@@ -3,6 +3,7 @@ package com.literp.verticle
 import com.literp.common.ErrorCodes
 import com.literp.repository.LocationRepository
 import com.literp.repository.ProductRepository
+import com.literp.test.HttpResult
 import com.literp.test.HttpTestSupport
 import com.literp.test.SecurityTestFixture
 import com.literp.test.TestDatabase
@@ -1316,6 +1317,160 @@ class AuthenticationHttpIntegrationTest {
         assertEquals(403, wrongOrganization.status)
         HttpTestSupport.assertErrorEnvelope(requireNotNull(wrongOrganization.json), 403, ErrorCodes.FORBIDDEN)
     }
+
+    @Test
+    fun manufacturingBomPlaceholdersAuthenticateAuthorizeAndNeverReturnData() {
+        val bomId = UUID.randomUUID().toString()
+        val bomLineId = UUID.randomUUID().toString()
+        val productId = UUID.randomUUID().toString()
+        val componentProductId = UUID.randomUUID().toString()
+        val idempotency = mapOf("Idempotency-Key" to "bom-placeholder-key-0001")
+        val requests = listOf(
+            BomPlaceholderRequest(
+                "createBillOfMaterial",
+                "POST",
+                "/api/v1/manufacturing/boms",
+                write = true,
+                body = JsonObject().put("productId", productId).put("bomVersion", 1),
+                headers = idempotency
+            ),
+            BomPlaceholderRequest(
+                "updateBillOfMaterial",
+                "PUT",
+                "/api/v1/manufacturing/boms/$bomId",
+                write = true,
+                body = JsonObject().put("productId", productId).put("bomVersion", 2)
+            ),
+            BomPlaceholderRequest(
+                "activateBillOfMaterial",
+                "POST",
+                "/api/v1/manufacturing/boms/$bomId/activate",
+                write = true
+            ),
+            BomPlaceholderRequest(
+                "deprecateBillOfMaterial",
+                "POST",
+                "/api/v1/manufacturing/boms/$bomId/deprecate",
+                write = true
+            ),
+            BomPlaceholderRequest(
+                "addBillOfMaterialLine",
+                "POST",
+                "/api/v1/manufacturing/boms/$bomId/lines",
+                write = true,
+                body = JsonObject()
+                    .put("componentProductId", componentProductId)
+                    .put("quantityPerUnit", 1.5)
+                    .put("scrapPercentage", 2.5)
+                    .put("sequence", 1),
+                headers = idempotency
+            ),
+            BomPlaceholderRequest(
+                "updateBillOfMaterialLine",
+                "PUT",
+                "/api/v1/manufacturing/boms/$bomId/lines/$bomLineId",
+                write = true,
+                body = JsonObject()
+                    .put("quantityPerUnit", 2.25)
+                    .put("scrapPercentage", 0)
+                    .put("sequence", 2)
+            ),
+            BomPlaceholderRequest(
+                "removeBillOfMaterialLine",
+                "DELETE",
+                "/api/v1/manufacturing/boms/$bomId/lines/$bomLineId",
+                write = true
+            )
+        )
+
+        requests.forEach { request ->
+            val response = http.request(request.method, request.path, request.body, request.headers)
+            assertEquals(401, response.status, "Expected anonymous ${request.operationId} to be rejected")
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 401, ErrorCodes.UNAUTHENTICATED)
+            assertEquals("Bearer", response.header("WWW-Authenticate"))
+        }
+
+        val posOnly = securityFixture.authorization(
+            capabilities = setOf(
+                "pos.terminal.read",
+                "pos.terminal.write",
+                "pos.shift.open",
+                "pos.shift.read",
+                "pos.shift.close",
+                "pos.receipt.read"
+            )
+        )
+        requests.forEach { request ->
+            assertForbidden(http.request(request.method, request.path, request.body, request.headers + posOnly), request.operationId)
+        }
+
+        val readOnly = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        requests.forEach { request ->
+            val response = http.request(request.method, request.path, request.body, request.headers + readOnly)
+            if (request.write) {
+                assertForbidden(response, request.operationId)
+            } else {
+                assertBomPlaceholder(response, request.operationId)
+            }
+        }
+
+        val humanWriter = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        requests.forEach { request ->
+            val requestId = "bom-${request.operationId}"
+            val response = http.request(
+                request.method,
+                request.path,
+                request.body,
+                request.headers + humanWriter + mapOf("X-Request-ID" to requestId)
+            )
+            if (request.write) {
+                assertBomPlaceholder(response, request.operationId)
+                assertEquals(requestId, response.header("X-Request-ID"), "Request ID not echoed for ${request.operationId}")
+            } else {
+                assertForbidden(response, request.operationId)
+            }
+        }
+
+        val serviceWriter = securityFixture.authorization(
+            capabilities = setOf("manufacturing.bom.write"),
+            operator = false,
+            principalKind = "service"
+        )
+        requests.filter { it.write }.forEach { request ->
+            assertForbidden(http.request(request.method, request.path, request.body, request.headers + serviceWriter), request.operationId)
+        }
+
+        val unknown = http.request(
+            "GET",
+            "/api/v1/manufacturing/unknown",
+            headers = securityFixture.authorization()
+        )
+        assertEquals(404, unknown.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(unknown.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+    }
+
+    private fun assertBomPlaceholder(response: HttpResult, operationId: String) {
+        assertEquals(501, response.status, "Expected $operationId to return the placeholder")
+        val json = requireNotNull(response.json)
+        HttpTestSupport.assertErrorEnvelope(json, 501, "NOT_IMPLEMENTED")
+        assertFalse(json.containsKey("data"), "Placeholder $operationId reported success data")
+    }
+
+    private fun assertForbidden(response: HttpResult, operationId: String) {
+        assertEquals(403, response.status, "Expected $operationId to be forbidden")
+        val json = requireNotNull(response.json)
+        HttpTestSupport.assertErrorEnvelope(json, 403, ErrorCodes.FORBIDDEN)
+        assertFalse(json.containsKey("data"), "Denied $operationId reported success data")
+    }
+
+    private data class BomPlaceholderRequest(
+        val operationId: String,
+        val method: String,
+        val path: String,
+        val write: Boolean,
+        val body: JsonObject? = null,
+        val headers: Map<String, String> = emptyMap()
+    )
 
     private data class Request(val method: String, val path: String)
 

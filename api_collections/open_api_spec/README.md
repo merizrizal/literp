@@ -79,6 +79,25 @@ lookup operations remain safe authenticated placeholders that return
 
 ---
 
+### 5. Manufacturing BOM API
+**Location:** `manufacturing-bom.yaml` / `manufacturing-bom.json`
+
+Publish the authenticated contract for bill-of-material definition and lifecycle
+operations. The list and detail reads are implemented read-only operations
+(`200`, `404` for a missing BOM, `400` for invalid input). The seven mutation
+operations are safe placeholders that return `501 NOT_IMPLEMENTED` after
+authentication and capability checks; no BOM mutation is implemented yet.
+
+**Documentation:** See [manufacturing-bom-README.md](manufacturing-bom-README.md) for contract and status details.
+
+**Features:**
+- Organization-wide scope with no location filter
+- Human-only writes; reads require the exact `manufacturing.bom.read` capability
+- Client-supplied positive versions and DRAFT-only header edits (intended)
+- Server-owned component SKU snapshots; no client actor or status fields
+
+---
+
 ## Quick Start
 
 ### View the Specs
@@ -237,7 +256,6 @@ location handlers.
 
 The following APIs are planned for future implementation:
 
-- **Bill of Materials API** - Define product recipes
 - **Work Order API** - Manage manufacturing orders
 - **Production Run API** - Track production batches
 

@@ -1,0 +1,21 @@
+meta {
+  name: Bom-Activate
+  type: http
+  seq: 53
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/boms/{{bomId}}/activate
+  auth: inherit
+}
+
+docs {
+  operationId: activateBillOfMaterial
+  request: POST /api/v1/manufacturing/boms/{bomId}/activate
+  status: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

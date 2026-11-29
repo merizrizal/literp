@@ -1,0 +1,29 @@
+meta {
+  name: Bom-Update
+  type: http
+  seq: 52
+}
+
+put {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/boms/{{bomId}}
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "productId": "{{productId}}",
+    "bomVersion": 2
+  }
+}
+
+docs {
+  operationId: updateBillOfMaterial
+  request: PUT /api/v1/manufacturing/boms/{bomId}
+  status: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

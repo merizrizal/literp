@@ -141,7 +141,9 @@ class SecurityTestFixture(
             "pos.shift.open",
             "pos.shift.read",
             "pos.shift.close",
-            "pos.receipt.read"
+            "pos.receipt.read",
+            "manufacturing.bom.read",
+            "manufacturing.bom.write"
         )
     }
 }

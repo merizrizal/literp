@@ -1,0 +1,35 @@
+meta {
+  name: Bom-Add-Line
+  type: http
+  seq: 55
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/boms/{{bomId}}/lines
+  body: json
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: bom-line-sample-0001
+}
+
+body:json {
+  {
+    "componentProductId": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    "quantityPerUnit": 1.5,
+    "scrapPercentage": 2.5,
+    "sequence": 1
+  }
+}
+
+docs {
+  operationId: addBillOfMaterialLine
+  request: POST /api/v1/manufacturing/boms/{bomId}/lines
+  status: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

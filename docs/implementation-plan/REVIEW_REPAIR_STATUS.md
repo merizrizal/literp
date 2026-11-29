@@ -3,7 +3,7 @@
 ## Repair contract and candidate
 
 - Review source: maintainer-supplied whole-snapshot review of Phase 00–04 and Phase 05 tasks 05.1–05.3.
-- Reviewed/current HEAD: `c3126c1987f650e21c2b3c6672fb776cd831ec07`; the candidate includes cumulative uncommitted repairs. All pre-existing continuation work was preserved.
+- Reviewed HEAD: `c3126c1987f650e21c2b3c6672fb776cd831ec07`. The cumulative repairs are committed on top of it in `537b0b5` (repair set) and `e007b30` (migration-downgrade follow-up), and reached `main` through PR #20 (merge `ad17958`). All pre-existing continuation work was preserved.
 - Requirements: phase plans, approved ADS behavior, the product narrative, authentication baseline and accepted layer-based structure. No standalone PRD is assumed.
 - The maintainer approved the recommended remaining financial and request-correlation decisions and continued implementation. The corresponding ADSs now distinguish approved decisions, completed local implementation, historical drafting text and external acceptance.
 - No deployment, manufacturing, external payment settlement, credential change, push or merge is included.
@@ -62,8 +62,8 @@ Python used the maintainer-approved `~/Documents/PyEnv/myEnv/` environment.
 
 ## U1: remaining external gate, not unfinished local implementation
 
-The final read-only REST recheck returned HTTP 200 with effective rules `deletion` and `non_fast_forward`, and HTTP 401 for classic branch protection. These results do not prove absence of classic protection or actual merge blocking. The previous inspected reviewed-commit check run count was zero; that is not a substitute for a PR run of the current uncommitted candidate.
+The final read-only REST recheck returned HTTP 200 with effective rules `deletion` and `non_fast_forward`, and HTTP 401 for classic branch protection. These results do not prove absence of classic protection or actual merge blocking. The previous inspected reviewed-commit check run count was zero; that is not a substitute for a PR run of the current candidate, which is committed at `ad17958`.
 
 A maintainer can complete inspection in the GitHub browser UI without installing `gh`, following [CI verification](../CI_VERIFICATION.md#inspect-merge-enforcement-without-gh). Verify required jobs, protected branch coverage, bypass policy and an actual failed-check merge denial; record nonsecret evidence. Do not paste credentials into this repository or a conversation. If policy changes are needed, they remain remote administrative work, not a local YAML repair.
 
-Local B1–B7 and N1–N2 repair implementation is complete and may undergo independent review. Full Phase 04 acceptance remains **BLOCKED on U1 external enforcement evidence**, not on more financial/correlation coding or another design approval. HEAD is unchanged; all repairs remain uncommitted. No commit, push, deployment, remote-policy mutation or credential change is claimed.
+Local B1–B7 and N1–N2 repair implementation is complete and may undergo independent review. Full Phase 04 acceptance remains **BLOCKED on U1 external enforcement evidence**, not on more financial/correlation coding or another design approval. The repairs are committed (`537b0b5`, `e007b30`, merged via `ad17958`). No deployment, remote-policy mutation or credential change is claimed.

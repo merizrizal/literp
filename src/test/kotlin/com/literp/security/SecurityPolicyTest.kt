@@ -72,16 +72,32 @@ class SecurityPolicyTest {
             "getPosReceiptByNumber" to ("pos.receipt.read" to ResourceScopeRequirement.POS_RECEIPT_ORDER_LOCATION),
             "listPosReceiptsBySalesOrder" to ("pos.receipt.read" to ResourceScopeRequirement.POS_RECEIPT_ORDER_LOCATION),
             "generatePosReceipt" to ("pos.receipt.write" to ResourceScopeRequirement.POS_RECEIPT_ORDER_LOCATION),
-            "createPosReceiptRefund" to ("pos.refund.create" to ResourceScopeRequirement.POS_RECEIPT_ORDER_LOCATION)
+            "createPosReceiptRefund" to ("pos.refund.create" to ResourceScopeRequirement.POS_RECEIPT_ORDER_LOCATION),
+            "listBillsOfMaterial" to ("manufacturing.bom.read" to ResourceScopeRequirement.NONE),
+            "createBillOfMaterial" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
+            "getBillOfMaterial" to ("manufacturing.bom.read" to ResourceScopeRequirement.NONE),
+            "updateBillOfMaterial" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
+            "activateBillOfMaterial" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
+            "deprecateBillOfMaterial" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
+            "addBillOfMaterialLine" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
+            "updateBillOfMaterialLine" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
+            "removeBillOfMaterialLine" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE)
         )
 
-        assertEquals(43, expected.size)
+        assertEquals(52, expected.size)
         assertEquals(expected.keys, ExplicitSecurityPolicy.businessOperationIds)
         val humanOnlyOperations = setOf(
             "openPosShift",
             "closePosShift",
             "generatePosReceipt",
-            "createPosReceiptRefund"
+            "createPosReceiptRefund",
+            "createBillOfMaterial",
+            "updateBillOfMaterial",
+            "activateBillOfMaterial",
+            "deprecateBillOfMaterial",
+            "addBillOfMaterialLine",
+            "updateBillOfMaterialLine",
+            "removeBillOfMaterialLine"
         )
 
         expected.forEach { (operationId, expectedRule) ->
@@ -92,7 +108,10 @@ class SecurityPolicyTest {
             if (expectedRule.second == ResourceScopeRequirement.NONE) {
                 val allowed = assertAllowed(decision, operationId)
                 assertEquals(expectedRule.first, allowed.capability)
-                assertEquals(PrincipalEligibility.AUTHENTICATED, allowed.principalEligibility)
+                assertEquals(
+                    if (operationId in humanOnlyOperations) PrincipalEligibility.HUMAN else PrincipalEligibility.AUTHENTICATED,
+                    allowed.principalEligibility
+                )
             } else {
                 val required = assertRequiresResourceScope(decision, operationId)
                 assertEquals(expectedRule.first, required.capability)
@@ -139,6 +158,41 @@ class SecurityPolicyTest {
             "createPosReceiptRefund",
             AuthorizationDenyReason.PRINCIPAL_NOT_ELIGIBLE
         )
+    }
+
+    @Test
+    fun humanOnlyBomWritesRejectServicePrincipalsAndReadsAllowServices() {
+        val policy = ExplicitSecurityPolicy("organization-1")
+        val servicePrincipal = principal.copy(
+            capabilities = setOf("manufacturing.bom.write"),
+            principalKind = PrincipalKind.SERVICE,
+            operator = false
+        )
+
+        listOf(
+            "createBillOfMaterial",
+            "updateBillOfMaterial",
+            "activateBillOfMaterial",
+            "deprecateBillOfMaterial",
+            "addBillOfMaterialLine",
+            "updateBillOfMaterialLine",
+            "removeBillOfMaterialLine"
+        ).forEach { operationId ->
+            assertDenied(
+                policy.require(servicePrincipal, operationId),
+                operationId,
+                AuthorizationDenyReason.PRINCIPAL_NOT_ELIGIBLE
+            )
+        }
+
+        val serviceReader = principal.copy(
+            capabilities = setOf("manufacturing.bom.read"),
+            principalKind = PrincipalKind.SERVICE,
+            operator = false
+        )
+        listOf("listBillsOfMaterial", "getBillOfMaterial").forEach { operationId ->
+            assertAllowed(policy.require(serviceReader, operationId), operationId)
+        }
     }
 
     @Test

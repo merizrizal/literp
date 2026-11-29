@@ -165,6 +165,31 @@ POS_RECEIPT_REFUND_TRIGGERS: Final[frozenset[str]] = frozenset(
 )
 
 
+MANUFACTURING_COMMAND_LEDGER_COLUMNS: Final[frozenset[str]] = POS_COMMAND_LEDGER_COLUMNS
+MANUFACTURING_COMMAND_LEDGER_CONSTRAINT: Final[str] = "uq_manufacturing_command_ledger_scope_key"
+MANUFACTURING_COMMAND_LEDGER_INDEX: Final[str] = (
+    "idx_manufacturing_command_ledger_operation_target_created"
+)
+BOM_ACTOR_COLUMNS: Final[frozenset[str]] = frozenset({"created_by", "updated_by"})
+BOM_CONSTRAINTS: Final[dict[str, tuple[str, str]]] = {
+    "uq_bill_of_material_product_version": ("bill_of_material", "u"),
+    "ck_bill_of_material_version_positive": ("bill_of_material", "c"),
+    "uq_bom_line_component": ("bom_line", "u"),
+    "uq_bom_line_sequence": ("bom_line", "u"),
+    "ck_bom_line_quantity_positive": ("bom_line", "c"),
+    "ck_bom_line_scrap_bounds": ("bom_line", "c"),
+    "ck_bom_line_sequence_positive": ("bom_line", "c"),
+}
+BOM_ACTIVE_INDEX: Final[str] = "uq_bill_of_material_one_active_per_product"
+BOM_LINE_BOM_FOREIGN_KEY: Final[str] = "bom_line_bom_id_fkey"
+BOM_EVENT_TRIGGERS: Final[frozenset[str]] = frozenset(
+    {
+        "trg_bill_of_material_event_immutable",
+        "trg_bill_of_material_event_no_truncate",
+    }
+)
+
+
 class MigrationVerificationError(Exception):
     pass
 
@@ -677,9 +702,163 @@ def verify_pos_receipt_refund_foundation(cursor) -> None:
         )
 
 
+def verify_bill_of_material_invariants(cursor) -> None:
+    cursor.execute(
+        """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'bill_of_material'
+        """
+    )
+    actual_columns = {row[0] for row in cursor.fetchall()}
+    missing_columns = BOM_ACTOR_COLUMNS - actual_columns
+    if missing_columns:
+        raise MigrationVerificationError(
+            "bill_of_material is missing actor columns: "
+            + ", ".join(sorted(missing_columns))
+        )
+
+    for constraint_name, (table_name, contype) in BOM_CONSTRAINTS.items():
+        cursor.execute(
+            """
+            SELECT 1
+            FROM pg_constraint constraint_entry
+            JOIN pg_class table_entry ON table_entry.oid = constraint_entry.conrelid
+            JOIN pg_namespace schema_entry ON schema_entry.oid = table_entry.relnamespace
+            WHERE schema_entry.nspname = 'public'
+              AND table_entry.relname = %s
+              AND constraint_entry.conname = %s
+              AND constraint_entry.contype = %s
+            """,
+            (table_name, constraint_name, contype),
+        )
+        if cursor.fetchone() is None:
+            raise MigrationVerificationError(
+                f"Missing bill-of-material constraint: {constraint_name}"
+            )
+
+    cursor.execute(
+        """
+        SELECT indexdef
+        FROM pg_indexes
+        WHERE schemaname = 'public'
+          AND tablename = 'bill_of_material'
+          AND indexname = %s
+        """,
+        (BOM_ACTIVE_INDEX,),
+    )
+    active_index = cursor.fetchone()
+    if (
+        active_index is None
+        or "UNIQUE INDEX" not in active_index[0].upper()
+        or "WHERE" not in active_index[0].upper()
+        or "ACTIVE" not in active_index[0].upper()
+    ):
+        raise MigrationVerificationError(
+            f"Missing one-active bill-of-material index: {BOM_ACTIVE_INDEX}"
+        )
+
+    cursor.execute(
+        """
+        SELECT confdeltype
+        FROM pg_constraint constraint_entry
+        JOIN pg_class table_entry ON table_entry.oid = constraint_entry.conrelid
+        JOIN pg_namespace schema_entry ON schema_entry.oid = table_entry.relnamespace
+        WHERE schema_entry.nspname = 'public'
+          AND table_entry.relname = 'bom_line'
+          AND constraint_entry.conname = %s
+          AND constraint_entry.contype = 'f'
+        """,
+        (BOM_LINE_BOM_FOREIGN_KEY,),
+    )
+    foreign_key = cursor.fetchone()
+    if foreign_key is None or foreign_key[0] != "r":
+        raise MigrationVerificationError(
+            f"Expected {BOM_LINE_BOM_FOREIGN_KEY} to be ON DELETE RESTRICT"
+        )
+
+    cursor.execute(
+        """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'manufacturing_command_ledger'
+        """
+    )
+    ledger_columns = {row[0] for row in cursor.fetchall()}
+    missing_ledger_columns = MANUFACTURING_COMMAND_LEDGER_COLUMNS - ledger_columns
+    if missing_ledger_columns:
+        raise MigrationVerificationError(
+            "manufacturing_command_ledger is missing columns: "
+            + ", ".join(sorted(missing_ledger_columns))
+        )
+
+    cursor.execute(
+        """
+        SELECT 1
+        FROM pg_constraint constraint_entry
+        JOIN pg_class table_entry ON table_entry.oid = constraint_entry.conrelid
+        JOIN pg_namespace schema_entry ON schema_entry.oid = table_entry.relnamespace
+        WHERE schema_entry.nspname = 'public'
+          AND table_entry.relname = 'manufacturing_command_ledger'
+          AND constraint_entry.conname = %s
+          AND constraint_entry.contype = 'u'
+        """,
+        (MANUFACTURING_COMMAND_LEDGER_CONSTRAINT,),
+    )
+    if cursor.fetchone() is None:
+        raise MigrationVerificationError(
+            "Missing manufacturing command-ledger uniqueness constraint: "
+            + MANUFACTURING_COMMAND_LEDGER_CONSTRAINT
+        )
+
+    cursor.execute(
+        """
+        SELECT 1
+        FROM pg_indexes
+        WHERE schemaname = 'public'
+          AND tablename = 'manufacturing_command_ledger'
+          AND indexname = %s
+        """,
+        (MANUFACTURING_COMMAND_LEDGER_INDEX,),
+    )
+    if cursor.fetchone() is None:
+        raise MigrationVerificationError(
+            f"Missing manufacturing command-ledger index: {MANUFACTURING_COMMAND_LEDGER_INDEX}"
+        )
+
+    cursor.execute(
+        """
+        SELECT trigger_entry.tgname
+        FROM pg_trigger trigger_entry
+        JOIN pg_class table_entry ON table_entry.oid = trigger_entry.tgrelid
+        JOIN pg_namespace schema_entry ON schema_entry.oid = table_entry.relnamespace
+        WHERE schema_entry.nspname = 'public'
+          AND table_entry.relname = 'bill_of_material_event'
+          AND NOT trigger_entry.tgisinternal
+        """
+    )
+    event_triggers = {row[0] for row in cursor.fetchall()}
+    missing_triggers = BOM_EVENT_TRIGGERS - event_triggers
+    if missing_triggers:
+        raise MigrationVerificationError(
+            "bill_of_material_event is missing append-only triggers: "
+            + ", ".join(sorted(missing_triggers))
+        )
+
+    cursor.execute("SELECT COUNT(*) FROM bill_of_material WHERE status = 'ACTIVE'")
+    if cursor.fetchone()[0] < 1:
+        raise MigrationVerificationError(
+            "Expected at least one ACTIVE bill_of_material seed row"
+        )
+
+    cursor.execute("SELECT COUNT(*) FROM bom_line")
+    if cursor.fetchone()[0] < 4:
+        raise MigrationVerificationError("Expected at least four bom_line seed rows")
+
+
 def verify_database(db_url: str, expected_head: str) -> None:
     print(
-        "Verifying Alembic head, seed data, POS ledger/schema invariants, and receipt/refund foundation..."
+        "Verifying Alembic head, seed data, POS ledger/schema invariants, receipt/refund foundation, and bill-of-material invariants..."
     )
     with psycopg.connect(db_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT version_num FROM alembic_version")
@@ -710,6 +889,8 @@ def verify_database(db_url: str, expected_head: str) -> None:
         verify_pos_order_context(cursor)
         verify_pos_payment_context(cursor)
         verify_pos_receipt_refund_foundation(cursor)
+        verify_bill_of_material_invariants(cursor)
+        print("Bill-of-material invariants verified")
 
     print(f"Alembic head verified: {expected_head}")
     for table_name, minimum_count in SEED_MINIMUMS.items():

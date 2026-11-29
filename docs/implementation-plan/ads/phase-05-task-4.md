@@ -2,9 +2,9 @@
 
 **Source:** [Phase 05, task 05.4](../05-pos-manufacturing-expansion.md#054-bom-api), following Task 05.3 receipt/refund work.
 
-**Status:** Proposed; design only. Task 05.4 behavior is not implemented by this document. The operation matrix, lifecycle rules, nested-BOM policy, and migration decisions below require approval. No deployment authorization.
+**Status:** Decisions approved by the maintainer on the recommended options (see "Approved decisions" below, which supersede the proposed wording where they differ). Chunk 0 discovery is complete. Task 05.4 behavior is not implemented; Chunk 1 has not started. No deployment authorization.
 
-**Evidence revision:** `f3c7e15`, branch `phase-05-task-3`, tracking `origin/phase-05-task-3`. The pre-existing untracked `phase-05-task-3.md` ADS was preserved. No fetch was performed.
+**Evidence revision:** `ad17958` (merge of PR #20), branch `phase-05-task-4`. Refreshed at Chunk 0 from the earlier revision `f3c7e15` (branch `phase-05-task-3`). At Chunk 0, nothing was staged or untracked; uncommitted changes were `build.gradle.kts`, `docs/implementation-plan/REVIEW_REPAIR_STATUS.md`, `docs/implementation-plan/ads/phase-05-task-2.md`, `docs/knowledge/PHASE_04_COMPLETION_EVIDENCE.md`, and the pre-existing `.idea/kotlinc.xml`. No fetch was performed.
 
 **Goal:** Publish and implement an authenticated BOM API that creates versioned draft definitions, manages component lines, safely activates one immutable version per finished product, and deprecates definitions without breaking work-order history.
 
@@ -97,7 +97,29 @@ Before repository/service behavior exists, every proposed handler method returns
 - Nested BOM definitions are allowed, but this task validates acyclicity only; explosion, rounding and material demand are deferred.
 - No tenant column exists in BOM tables; the current configured organization boundary remains the deployment boundary, consistent with existing data tables.
 
-#### Open confirmations for Chunk 0
+#### Approved decisions (Chunk 0 resolution)
+
+Approved by the maintainer on the recommended option for each blocker and decision below. These supersede the proposed or open wording in §I–§VI where they differ.
+
+- **B1 — graph-mutation serialization (option a).** Every graph-affecting writer takes one transaction-scoped PostgreSQL advisory lock before any BOM, line, or product row lock. Covered writers: BOM activate, deprecate, and any header or line update that changes graph edges; catalog changes to product type, base UOM, or active status for a product referenced by a BOM; and later work-order creation. The exact lock key and cross-domain lock map are to be written into the chunk that introduces the guard. Activation stays blocked until that guard is implemented and tested against transitive cross-product cycles and competing versions of one product.
+- **B2 — unit stability (option a, catalog reference guard).** The catalog rejects `product_type` or `base_uom` changes while the product is referenced by any BOM (as finished product or component) or any work order. This changes current catalog behavior, which permits those edits; the change is approved. To settle in that chunk: whether deactivating a referenced product is also blocked.
+- **D1 — contract.** The nine operations, their paths, and capabilities `manufacturing.bom.read` and `manufacturing.bom.write` are approved as proposed. Scope is organization-wide with no location filter.
+- **D2 — principals.** Writes are human-only. Reads are allowed for human and service principals that hold the exact read capability.
+- **D3 — versions and lifecycle.** The client supplies a positive `bomVersion`, unique per product; no `MAX + 1`. Header edits only while DRAFT. No delete and no reactivation; DEPRECATED is terminal.
+- **D4 — idempotency.** `Idempotency-Key` is required on create and add-line; lifecycle commands are repeatable without it. A new manufacturing command ledger is used, not `pos_command_ledger`.
+- **D5 — nesting.** Nested BOMs are allowed; acyclicity is checked at activation under B1.
+- **D6 — numeric bounds.** Quantity positive with at most three decimals. Scrap 0–100 with at most two decimals, enforced by a check constraint (`Numeric(5,2)` alone allows 999.99). Sequence positive.
+- **D7 — history protection.** The new migration changes `bom_line.bom_id` from `ON DELETE CASCADE` to restrict, so a BOM cannot be deleted with its lines at the database level.
+
+**Environment and evidence:**
+- **E1.** Validation database: the existing `literp_pgsql_test` (127.0.0.1:55432, database `literp_test`), reused rather than recreated. At Chunk 0 it was at Alembic head `c7a8e2f4d6b1`, with one ACTIVE BOM (`bom_latte_v1`), four BOM lines, and 16 work orders. The seed generates those 16 work orders: two explicit, plus fourteen `WO-SIM-*` created in a loop over `SIM_SEED_DAYS`; all bind to the ACTIVE latte BOM. Python: `~/Documents/PyEnv/myEnv/` (Python 3.14.4; `pip check` clean; alembic, SQLAlchemy, psycopg, psycopg2, and PyYAML importable).
+- **E2.** This ADS was refreshed at Chunk 0: status and evidence revision. It cites no dependency versions. The 05.2 ADS still carries Kotlin 2.4.20 and Vert.x 5.2.0 in its historical evidence table; it is left unchanged as history.
+- **E3.** Independent review of Task 05.3 is deferred by the maintainer. 05.4 work proceeds on the unreviewed 05.3 code, and that residual risk is recorded.
+- **E4 (plan checklist).** The Phase 05 plan's 05.4 item for the lock protocol and UOM interpretation stays unchecked until B1 and B2 are implemented and tested.
+
+**Sequencing note (not yet a decided ladder):** B1 and B2 each need their guard implemented before Chunk 6 activation. Placement is either a prerequisite chunk before Chunk 6 or inside Chunks 2 and 5; this is fixed when the Chunk 1 ladder is confirmed. D6 and D7 belong to the Chunk 2 migration.
+
+#### Open confirmations for Chunk 0 (resolved above; retained for traceability)
 
 - Approve all nine paths/operation IDs, capabilities, authenticated principal eligibility and organization-wide scope.
 - Approve client-selected positive versions, DRAFT-only header mutation and no BOM delete/reactivation.
@@ -306,4 +328,4 @@ skips and stop.
 
 This design treats BOMs as versioned, immutable production definitions rather than editable rows used in place. Draft-only edits, product/version and line constraints, atomic active-version replacement, actor/lifecycle evidence and cycle-safe activation give Task 05.5 a stable BOM identity without implementing work orders early.
 
-Approve sequencing, the operation matrix, lifecycle/version policy, nested-BOM/UOM semantics and idempotency/audit persistence; then execute Chunk 0. Implementation must stop after Task 05.4 acceptance. Work orders, production runs and manufacturing inventory movements remain Tasks 05.5 and 05.6 and require separate authorization.
+The decisions were approved at Chunk 0 (see "Approved decisions"). The next step is Chunk 1, under a new single-chunk authorization. Implementation must stop after Task 05.4 acceptance. Work orders, production runs and manufacturing inventory movements remain Tasks 05.5 and 05.6 and require separate authorization.
