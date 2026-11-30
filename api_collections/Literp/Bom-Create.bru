@@ -24,7 +24,7 @@ body:json {
 docs {
   operationId: createBillOfMaterial
   request: POST /api/v1/manufacturing/boms
-  status: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice.
+  status: Implemented draft write; returns 201 after authentication and capability checks. Create requires Idempotency-Key.
 }
 
 settings {

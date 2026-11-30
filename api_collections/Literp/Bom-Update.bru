@@ -20,7 +20,7 @@ body:json {
 docs {
   operationId: updateBillOfMaterial
   request: PUT /api/v1/manufacturing/boms/{bomId}
-  status: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice.
+  status: Implemented draft write; returns 200 after authentication and capability checks. Update takes no Idempotency-Key.
 }
 
 settings {

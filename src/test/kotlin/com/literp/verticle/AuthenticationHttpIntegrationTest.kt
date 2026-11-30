@@ -1321,26 +1321,7 @@ class AuthenticationHttpIntegrationTest {
     @Test
     fun manufacturingBomPlaceholdersAuthenticateAuthorizeAndNeverReturnData() {
         val bomId = UUID.randomUUID().toString()
-        val bomLineId = UUID.randomUUID().toString()
-        val productId = UUID.randomUUID().toString()
-        val componentProductId = UUID.randomUUID().toString()
-        val idempotency = mapOf("Idempotency-Key" to "bom-placeholder-key-0001")
         val requests = listOf(
-            BomPlaceholderRequest(
-                "createBillOfMaterial",
-                "POST",
-                "/api/v1/manufacturing/boms",
-                write = true,
-                body = JsonObject().put("productId", productId).put("bomVersion", 1),
-                headers = idempotency
-            ),
-            BomPlaceholderRequest(
-                "updateBillOfMaterial",
-                "PUT",
-                "/api/v1/manufacturing/boms/$bomId",
-                write = true,
-                body = JsonObject().put("productId", productId).put("bomVersion", 2)
-            ),
             BomPlaceholderRequest(
                 "activateBillOfMaterial",
                 "POST",
@@ -1351,34 +1332,6 @@ class AuthenticationHttpIntegrationTest {
                 "deprecateBillOfMaterial",
                 "POST",
                 "/api/v1/manufacturing/boms/$bomId/deprecate",
-                write = true
-            ),
-            BomPlaceholderRequest(
-                "addBillOfMaterialLine",
-                "POST",
-                "/api/v1/manufacturing/boms/$bomId/lines",
-                write = true,
-                body = JsonObject()
-                    .put("componentProductId", componentProductId)
-                    .put("quantityPerUnit", 1.5)
-                    .put("scrapPercentage", 2.5)
-                    .put("sequence", 1),
-                headers = idempotency
-            ),
-            BomPlaceholderRequest(
-                "updateBillOfMaterialLine",
-                "PUT",
-                "/api/v1/manufacturing/boms/$bomId/lines/$bomLineId",
-                write = true,
-                body = JsonObject()
-                    .put("quantityPerUnit", 2.25)
-                    .put("scrapPercentage", 0)
-                    .put("sequence", 2)
-            ),
-            BomPlaceholderRequest(
-                "removeBillOfMaterialLine",
-                "DELETE",
-                "/api/v1/manufacturing/boms/$bomId/lines/$bomLineId",
                 write = true
             )
         )

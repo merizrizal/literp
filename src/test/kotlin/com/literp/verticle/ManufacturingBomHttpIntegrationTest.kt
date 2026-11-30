@@ -15,10 +15,12 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import io.vertx.rxjava3.core.Vertx as RxVertx
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -194,6 +196,421 @@ class ManufacturingBomHttpIntegrationTest {
         }
     }
 
+    @Test
+    fun createReturns201ReplaysAndRejectsChangedPayload() {
+        assumeTrue(disposableChunk4Database(), CHUNK4_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val product = createProduct("CH4-H9-${suffix()}")
+        val key = "http-replay-${suffix()}"
+        try {
+            val created = http.expect("POST", "/api/v1/manufacturing/boms", 201, body = bomBody(product, 1), headers = write + idempotency(key))
+            val data = requireNotNull(created.json).getJsonObject("data")
+            assertEquals("DRAFT", data.getString("status"))
+            assertEquals(0, data.getJsonArray("lines").size())
+
+            val replay = http.expect("POST", "/api/v1/manufacturing/boms", 201, body = bomBody(product, 1), headers = write + idempotency(key))
+            assertEquals(data, requireNotNull(replay.json).getJsonObject("data"))
+
+            val changed = http.request("POST", "/api/v1/manufacturing/boms", bomBody(product, 2), write + idempotency(key))
+            assertEquals(409, changed.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(changed.json), 409, ErrorCodes.CONFLICT)
+        } finally {
+            productRepository.deleteProduct(product).blockingGet()
+        }
+    }
+
+    @Test
+    fun createValidationAndAuthorizationAreEnforcedBeforeWrites() {
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val body = bomBody(SEED_PRODUCT_ID, 1)
+
+        val missingKey = http.request("POST", "/api/v1/manufacturing/boms", body, write)
+        assertEquals(400, missingKey.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(missingKey.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val extraField = http.request(
+            "POST",
+            "/api/v1/manufacturing/boms",
+            JsonObject(body.encode()).put("status", "ACTIVE"),
+            write + idempotency("http-extra-field-0001")
+        )
+        assertEquals(400, extraField.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(extraField.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val zeroVersion = http.request("POST", "/api/v1/manufacturing/boms", bomBody(SEED_PRODUCT_ID, 0), write + idempotency("http-zero-0001"))
+        assertEquals(400, zeroVersion.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(zeroVersion.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val anonymous = http.request("POST", "/api/v1/manufacturing/boms", body, idempotency("http-anon-0001"))
+        assertEquals(401, anonymous.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(anonymous.json), 401, ErrorCodes.UNAUTHENTICATED)
+        assertEquals("Bearer", anonymous.header("WWW-Authenticate"))
+
+        val readOnly = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        assertForbidden(http.request("POST", "/api/v1/manufacturing/boms", body, readOnly + idempotency("http-read-0001")))
+
+        val posOnly = securityFixture.authorization(capabilities = setOf("pos.terminal.read", "pos.shift.read", "pos.receipt.read"))
+        assertForbidden(http.request("POST", "/api/v1/manufacturing/boms", body, posOnly + idempotency("http-pos-0001")))
+
+        val serviceWriter = securityFixture.authorization(
+            capabilities = setOf("manufacturing.bom.write"),
+            operator = false,
+            principalKind = "service"
+        )
+        assertForbidden(http.request("POST", "/api/v1/manufacturing/boms", body, serviceWriter + idempotency("http-svc-0001")))
+    }
+
+    @Test
+    fun createConflictsNotFoundAndServiceProductsAreMapped() {
+        assumeTrue(disposableChunk4Database(), CHUNK4_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val product = createProduct("CH4-H11-${suffix()}")
+        val serviceProduct = createProductOfType("CH4-H11S-${suffix()}", "SERVICE")
+        try {
+            http.expect("POST", "/api/v1/manufacturing/boms", 201, body = bomBody(product, 1), headers = write + idempotency("dup-first-${suffix()}"))
+
+            val duplicate = http.request("POST", "/api/v1/manufacturing/boms", bomBody(product, 1), write + idempotency("dup-second-${suffix()}"))
+            assertEquals(409, duplicate.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(duplicate.json), 409, ErrorCodes.CONFLICT)
+
+            val missing = http.request("POST", "/api/v1/manufacturing/boms", bomBody(UUID.randomUUID().toString(), 1), write + idempotency("missing-${suffix()}"))
+            assertEquals(404, missing.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(missing.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+
+            val service = http.request("POST", "/api/v1/manufacturing/boms", bomBody(serviceProduct, 1), write + idempotency("service-${suffix()}"))
+            assertEquals(409, service.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(service.json), 409, ErrorCodes.CONFLICT)
+        } finally {
+            productRepository.deleteProduct(product).blockingGet()
+            productRepository.deleteProduct(serviceProduct).blockingGet()
+        }
+    }
+
+    @Test
+    fun updateSuccessAndDenialsAreEnforced() {
+        assumeTrue(disposableChunk4Database(), CHUNK4_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val read = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        val productA = createProduct("CH4-H12A-${suffix()}")
+        val productB = createProduct("CH4-H12B-${suffix()}")
+        try {
+            val bomId = requireNotNull(
+                http.expect("POST", "/api/v1/manufacturing/boms", 201, body = bomBody(productA, 1), headers = write + idempotency("update-create-${suffix()}")).json
+            ).getJsonObject("data").getString("bomId")
+
+            val updated = http.expect("PUT", "/api/v1/manufacturing/boms/$bomId", 200, body = bomBody(productB, 2), headers = write)
+            val data = requireNotNull(updated.json).getJsonObject("data")
+            assertEquals(productB, data.getString("productId"))
+            assertEquals(2, data.getInteger("bomVersion"))
+
+            val seedConflict = http.request("PUT", "/api/v1/manufacturing/boms/$SEED_BOM_ID", bomBody(SEED_PRODUCT_ID, 9), write)
+            assertEquals(409, seedConflict.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(seedConflict.json), 409, ErrorCodes.CONFLICT)
+
+            val unknown = http.request("PUT", "/api/v1/manufacturing/boms/${UUID.randomUUID()}", bomBody(productB, 3), write)
+            assertEquals(404, unknown.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(unknown.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+
+            val malformed = http.request("PUT", "/api/v1/manufacturing/boms/not-a-uuid", bomBody(productB, 3), write)
+            assertEquals(400, malformed.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(malformed.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+            val anonymous = http.request("PUT", "/api/v1/manufacturing/boms/$bomId", bomBody(productB, 4))
+            assertEquals(401, anonymous.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(anonymous.json), 401, ErrorCodes.UNAUTHENTICATED)
+
+            assertForbidden(http.request("PUT", "/api/v1/manufacturing/boms/$bomId", bomBody(productB, 4), read))
+        } finally {
+            productRepository.deleteProduct(productA).blockingGet()
+            productRepository.deleteProduct(productB).blockingGet()
+        }
+    }
+
+    @Test
+    fun addLineReturns201ReplaysAndRejectsChangedPayload() {
+        assumeTrue(disposableChunk5Database(), CHUNK5_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val product = createProduct("CH5-H1-${suffix()}")
+        val component = createProduct("CH5-H1C-${suffix()}")
+        try {
+            val bomId = createDraftBom(product, write, "h1-bom-${suffix()}")
+            val path = "/api/v1/manufacturing/boms/$bomId/lines"
+            val key = "http-line-${suffix()}"
+
+            val created = http.expect("POST", path, 201, body = lineBody(component, "1.5", "2.5", 1), headers = write + idempotency(key))
+            val data = requireNotNull(created.json).getJsonObject("data")
+            assertEquals(component, data.getString("componentProductId"))
+            assertEquals(1, data.getInteger("sequence"))
+
+            val replay = http.expect("POST", path, 201, body = lineBody(component, "1.5", "2.5", 1), headers = write + idempotency(key))
+            assertEquals(data, requireNotNull(replay.json).getJsonObject("data"))
+
+            val changed = http.request("POST", path, lineBody(component, "2.5", "2.5", 1), write + idempotency(key))
+            assertEquals(409, changed.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(changed.json), 409, ErrorCodes.CONFLICT)
+        } finally {
+            productRepository.deleteProduct(product).blockingGet()
+            productRepository.deleteProduct(component).blockingGet()
+        }
+    }
+
+    @Test
+    fun addLineValidationAndAuthorizationBeforeWrites() {
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val path = "/api/v1/manufacturing/boms/$SEED_BOM_ID/lines"
+        val component = UUID.randomUUID().toString()
+        val body = lineBody(component, "1.5", "2.5", 1)
+
+        val missingKey = http.request("POST", path, body, write)
+        assertEquals(400, missingKey.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(missingKey.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val extraField = http.request("POST", path, JsonObject(body.encode()).put("status", "ACTIVE"), write + idempotency("h2-extra-0001"))
+        assertEquals(400, extraField.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(extraField.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val tooPrecise = http.request("POST", path, lineBody(component, "1.2345", "2.5", 1), write + idempotency("h2-precise-0001"))
+        assertEquals(400, tooPrecise.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(tooPrecise.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val scrapTooHigh = http.request("POST", path, lineBody(component, "1.5", "100.01", 1), write + idempotency("h2-scrap-0001"))
+        assertEquals(400, scrapTooHigh.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(scrapTooHigh.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val zeroSequence = http.request("POST", path, lineBody(component, "1.5", "2.5", 0), write + idempotency("h2-sequence-0001"))
+        assertEquals(400, zeroSequence.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(zeroSequence.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val missingComponent = http.request(
+            "POST",
+            path,
+            JsonObject().put("quantityPerUnit", 1.5).put("scrapPercentage", 2.5).put("sequence", 1),
+            write + idempotency("h2-no-component-0001")
+        )
+        assertEquals(400, missingComponent.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(missingComponent.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val anonymous = http.request("POST", path, body, idempotency("h2-anon-0001"))
+        assertEquals(401, anonymous.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(anonymous.json), 401, ErrorCodes.UNAUTHENTICATED)
+        assertEquals("Bearer", anonymous.header("WWW-Authenticate"))
+
+        val readOnly = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        assertForbidden(http.request("POST", path, body, readOnly + idempotency("h2-read-0001")))
+
+        val posOnly = securityFixture.authorization(capabilities = setOf("pos.terminal.read", "pos.shift.read", "pos.receipt.read"))
+        assertForbidden(http.request("POST", path, body, posOnly + idempotency("h2-pos-0001")))
+
+        val serviceWriter = securityFixture.authorization(
+            capabilities = setOf("manufacturing.bom.write"),
+            operator = false,
+            principalKind = "service"
+        )
+        assertForbidden(http.request("POST", path, body, serviceWriter + idempotency("h2-svc-0001")))
+    }
+
+    @Test
+    fun addLineNotFoundConflictAndServiceComponent() {
+        assumeTrue(disposableChunk5Database(), CHUNK5_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val product = createProduct("CH5-H3-${suffix()}")
+        val component = createProduct("CH5-H3C-${suffix()}")
+        val serviceComponent = createProductOfType("CH5-H3S-${suffix()}", "SERVICE")
+        try {
+            val bomId = createDraftBom(product, write, "h3-bom-${suffix()}")
+            val path = "/api/v1/manufacturing/boms/$bomId/lines"
+
+            val missingBom = http.request(
+                "POST",
+                "/api/v1/manufacturing/boms/${UUID.randomUUID()}/lines",
+                lineBody(component, "1.5", "2.5", 1),
+                write + idempotency("h3-missing-bom-${suffix()}")
+            )
+            assertEquals(404, missingBom.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(missingBom.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+
+            val missingComponent = http.request(
+                "POST",
+                path,
+                lineBody(UUID.randomUUID().toString(), "1.5", "2.5", 1),
+                write + idempotency("h3-missing-component-${suffix()}")
+            )
+            assertEquals(404, missingComponent.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(missingComponent.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+
+            val serviceConflict = http.request(
+                "POST",
+                path,
+                lineBody(serviceComponent, "1.5", "2.5", 1),
+                write + idempotency("h3-service-${suffix()}")
+            )
+            assertEquals(409, serviceConflict.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(serviceConflict.json), 409, ErrorCodes.CONFLICT)
+
+            http.expect("POST", path, 201, body = lineBody(component, "1.5", "2.5", 1), headers = write + idempotency("h3-first-${suffix()}"))
+            val duplicate = http.request("POST", path, lineBody(component, "1.0", "0", 2), write + idempotency("h3-duplicate-${suffix()}"))
+            assertEquals(409, duplicate.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(duplicate.json), 409, ErrorCodes.CONFLICT)
+
+            val seedConflict = http.request(
+                "POST",
+                "/api/v1/manufacturing/boms/$SEED_BOM_ID/lines",
+                lineBody(component, "1.5", "2.5", 9),
+                write + idempotency("h3-seed-${suffix()}")
+            )
+            assertEquals(409, seedConflict.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(seedConflict.json), 409, ErrorCodes.CONFLICT)
+        } finally {
+            productRepository.deleteProduct(product).blockingGet()
+            productRepository.deleteProduct(component).blockingGet()
+            productRepository.deleteProduct(serviceComponent).blockingGet()
+        }
+    }
+
+    @Test
+    fun updateLineReturns200AndDeniesComponentChange() {
+        assumeTrue(disposableChunk5Database(), CHUNK5_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val read = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        val product = createProduct("CH5-H4-${suffix()}")
+        val component = createProduct("CH5-H4C-${suffix()}")
+        val otherComponent = createProduct("CH5-H4O-${suffix()}")
+        try {
+            val bomId = createDraftBom(product, write, "h4-bom-${suffix()}")
+            val lineId = requireNotNull(
+                http.expect("POST", "/api/v1/manufacturing/boms/$bomId/lines", 201, body = lineBody(component, "1.5", "2.5", 1), headers = write + idempotency("h4-line-${suffix()}")).json
+            ).getJsonObject("data").getString("bomLineId")
+            val path = "/api/v1/manufacturing/boms/$bomId/lines/$lineId"
+
+            val updated = http.expect("PUT", path, 200, body = lineUpdateBody("2.25", "0", 2), headers = write)
+            val data = requireNotNull(updated.json).getJsonObject("data")
+            assertEquals(lineId, data.getString("bomLineId"))
+            assertEquals(component, data.getString("componentProductId"))
+            assertEquals(2, data.getInteger("sequence"))
+
+            val componentChange = http.request("PUT", path, lineBody(otherComponent, "2.25", "0", 2), write)
+            assertEquals(400, componentChange.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(componentChange.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+            val unknown = http.request("PUT", "/api/v1/manufacturing/boms/$bomId/lines/${UUID.randomUUID()}", lineUpdateBody("2.25", "0", 3), write)
+            assertEquals(404, unknown.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(unknown.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+
+            val anonymous = http.request("PUT", path, lineUpdateBody("2.25", "0", 2))
+            assertEquals(401, anonymous.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(anonymous.json), 401, ErrorCodes.UNAUTHENTICATED)
+
+            assertForbidden(http.request("PUT", path, lineUpdateBody("2.25", "0", 2), read))
+        } finally {
+            productRepository.deleteProduct(product).blockingGet()
+            productRepository.deleteProduct(component).blockingGet()
+            productRepository.deleteProduct(otherComponent).blockingGet()
+        }
+    }
+
+    @Test
+    fun removeLineReturns204AndIsRepeatable() {
+        assumeTrue(disposableChunk5Database(), CHUNK5_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val read = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        val product = createProduct("CH5-H5-${suffix()}")
+        val component = createProduct("CH5-H5C-${suffix()}")
+        try {
+            val bomId = createDraftBom(product, write, "h5-bom-${suffix()}")
+            val lineId = requireNotNull(
+                http.expect("POST", "/api/v1/manufacturing/boms/$bomId/lines", 201, body = lineBody(component, "1.5", "2.5", 1), headers = write + idempotency("h5-line-${suffix()}")).json
+            ).getJsonObject("data").getString("bomLineId")
+            val path = "/api/v1/manufacturing/boms/$bomId/lines/$lineId"
+
+            http.expect("DELETE", path, 204, headers = write)
+            http.expect("DELETE", path, 204, headers = write)
+
+            val unknownBom = http.request("DELETE", "/api/v1/manufacturing/boms/${UUID.randomUUID()}/lines/$lineId", headers = write)
+            assertEquals(404, unknownBom.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(unknownBom.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+
+            val seed = http.request("DELETE", "/api/v1/manufacturing/boms/$SEED_BOM_ID/lines/$SEED_BOM_LINE_ID", headers = write)
+            assertEquals(409, seed.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(seed.json), 409, ErrorCodes.CONFLICT)
+
+            val malformed = http.request("DELETE", "/api/v1/manufacturing/boms/$bomId/lines/not-a-uuid", headers = write)
+            assertEquals(400, malformed.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(malformed.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+            val anonymous = http.request("DELETE", path)
+            assertEquals(401, anonymous.status)
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(anonymous.json), 401, ErrorCodes.UNAUTHENTICATED)
+
+            assertForbidden(http.request("DELETE", path, headers = read))
+        } finally {
+            productRepository.deleteProduct(product).blockingGet()
+            productRepository.deleteProduct(component).blockingGet()
+        }
+    }
+
+    @Test
+    fun lineNumericValuesRoundTripExactly() {
+        assumeTrue(disposableChunk5Database(), CHUNK5_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val read = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        val product = createProduct("CH5-H6-${suffix()}")
+        val components = NUMERIC_CASES.map { createProduct("CH5-H6C-${suffix()}") }
+        try {
+            val bomId = createDraftBom(product, write, "h6-bom-${suffix()}")
+            val path = "/api/v1/manufacturing/boms/$bomId/lines"
+
+            NUMERIC_CASES.forEachIndexed { index, case ->
+                val created = http.expect(
+                    "POST",
+                    path,
+                    201,
+                    body = lineBody(components[index], case.quantity, case.scrap, case.sequence),
+                    headers = write + idempotency("h6-line-$index-${suffix()}")
+                )
+                val data = requireNotNull(created.json).getJsonObject("data")
+                assertEquals(0, BigDecimal(data.getValue("quantityPerUnit").toString()).compareTo(BigDecimal(case.quantity)))
+                assertEquals(0, BigDecimal(data.getValue("scrapPercentage").toString()).compareTo(BigDecimal(case.scrap)))
+
+                val stored = pool.preparedQuery(
+                    "SELECT quantity_per_unit::text AS quantity, scrap_percentage::text AS scrap FROM bom_line WHERE bom_line_id = $1"
+                ).rxExecute(Tuple.of(data.getString("bomLineId"))).blockingGet().first()
+                assertEquals(case.storedQuantity, stored.getString("quantity"), "stored quantity for ${case.quantity}")
+                assertEquals(case.storedScrap, stored.getString("scrap"), "stored scrap for ${case.scrap}")
+            }
+
+            val largest = http.request("GET", "/api/v1/manufacturing/boms/$bomId", headers = read)
+            assertEquals(200, largest.status)
+            assertTrue(
+                requireNotNull(largest.json).getJsonObject("data").getJsonArray("lines").size() == NUMERIC_CASES.size,
+                "Every numeric case must persist exactly one line"
+            )
+        } finally {
+            productRepository.deleteProduct(product).blockingGet()
+            components.forEach { productRepository.deleteProduct(it).blockingGet() }
+        }
+    }
+
+    private fun createDraftBom(productId: String, write: Map<String, String>, key: String): String =
+        requireNotNull(
+            http.expect("POST", "/api/v1/manufacturing/boms", 201, body = bomBody(productId, 1), headers = write + idempotency(key)).json
+        ).getJsonObject("data").getString("bomId")
+
+    private fun lineBody(componentProductId: String, quantity: String, scrap: String, sequence: Int): JsonObject =
+        JsonObject("""{"componentProductId":"$componentProductId","quantityPerUnit":$quantity,"scrapPercentage":$scrap,"sequence":$sequence}""")
+
+    private fun lineUpdateBody(quantity: String, scrap: String, sequence: Int): JsonObject =
+        JsonObject("""{"quantityPerUnit":$quantity,"scrapPercentage":$scrap,"sequence":$sequence}""")
+
+    private fun bomBody(productId: String, bomVersion: Int): JsonObject =
+        JsonObject().put("productId", productId).put("bomVersion", bomVersion)
+
+    private fun idempotency(key: String): Map<String, String> = mapOf("Idempotency-Key" to key)
+
+    private fun createProductOfType(sku: String, productType: String): String =
+        productRepository.createProduct(sku, "Chunk 4 HTTP Product $sku", productType, TestDatabase.SEED_UOM_UNIT, true, JsonObject())
+            .blockingGet()
+            .getString("productId")
+
     private fun assertForbidden(response: HttpResult) {
         assertEquals(403, response.status, "Expected read to be forbidden")
         val json = requireNotNull(response.json)
@@ -243,5 +660,43 @@ class ManufacturingBomHttpIntegrationTest {
             val tests = System.getenv("LITERP_TEST_PG_DATABASE")
             return application != null && application == tests && DISPOSABLE_DATABASE_NAME.matches(application)
         }
+
+        val DISPOSABLE_CHUNK4_DATABASE_NAME = Regex("""literp_chunk4_\d{14}""")
+        const val CHUNK4_FIXTURE_SKIP_REASON =
+            "Chunk 4 write-path HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk4_<UTC14> (G4-B=i); skipped so literp_test is not written"
+
+        fun disposableChunk4Database(): Boolean {
+            val application = System.getenv("LITERP_PG_DATABASE")
+            val tests = System.getenv("LITERP_TEST_PG_DATABASE")
+            return application != null && application == tests && DISPOSABLE_CHUNK4_DATABASE_NAME.matches(application)
+        }
+
+        const val SEED_BOM_LINE_ID = "38bc8d44-b8f6-4ca9-8d00-b25ea75ef535"
+        val DISPOSABLE_CHUNK5_DATABASE_NAME = Regex("""literp_chunk5_\d{14}""")
+        const val CHUNK5_FIXTURE_SKIP_REASON =
+            "Chunk 5 write-path HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk5_<UTC14> (G5-B=i); skipped so literp_test is not written"
+
+        fun disposableChunk5Database(): Boolean {
+            val application = System.getenv("LITERP_PG_DATABASE")
+            val tests = System.getenv("LITERP_TEST_PG_DATABASE")
+            return application != null && application == tests && DISPOSABLE_CHUNK5_DATABASE_NAME.matches(application)
+        }
+
+        val NUMERIC_CASES = listOf(
+            NumericCase("1.5", "2.5", 1, "1.500", "2.50"),
+            NumericCase("2.5", "0", 2, "2.500", "0.00"),
+            NumericCase("0.001", "0.01", 3, "0.001", "0.01"),
+            NumericCase("999999999.999", "100", 4, "999999999.999", "100.00"),
+            NumericCase("2.25", "0", 5, "2.250", "0.00"),
+            NumericCase("0.01", "0", 6, "0.010", "0.00")
+        )
     }
+
+    private data class NumericCase(
+        val quantity: String,
+        val scrap: String,
+        val sequence: Int,
+        val storedQuantity: String,
+        val storedScrap: String
+    )
 }

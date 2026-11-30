@@ -12,7 +12,7 @@ delete {
 docs {
   operationId: removeBillOfMaterialLine
   request: DELETE /api/v1/manufacturing/boms/{bomId}/lines/{bomLineId}
-  status: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice.
+  status: Implemented draft write; returns 201 (add), 200 (update) or 204 (remove) after authentication and capability checks. Add requires Idempotency-Key.
 }
 
 settings {

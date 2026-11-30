@@ -18,11 +18,20 @@ is kept synchronized with the YAML source and the application version (`0.0.1`).
 operations**. They return `200` on success, `404 RESOURCE_NOT_FOUND` for a
 missing bill of material, and `400` for invalid filters or identifiers, all
 after bearer authentication and the exact `manufacturing.bom.read` capability
-check. The seven mutation operations are **authenticated placeholders**. Each
-one returns `501 NOT_IMPLEMENTED` only after bearer authentication and its
-capability and principal checks pass. No mutation behavior, persistence,
-idempotency reservation, or success data is claimed by this contract. Later
-slices implement the mutations behind the same routes.
+check. `createBillOfMaterial` and `updateBillOfMaterial` are **implemented
+draft writes**: create returns `201` (or the stored response for a same-key,
+same-payload retry) and update returns `200`, after bearer authentication, the
+human-principal and exact `manufacturing.bom.write` checks, and the draft and
+product rules. `addBillOfMaterialLine`, `updateBillOfMaterialLine`, and
+`removeBillOfMaterialLine` are **implemented draft line writes**: add returns
+`201` (or the stored response for a same-key, same-payload retry), update
+returns `200`, and remove returns `204`, after the same checks and the draft
+and no-work-order rules. The two remaining mutation operations
+(`activateBillOfMaterial` and `deprecateBillOfMaterial`) are **authenticated
+placeholders**. Each returns `501 NOT_IMPLEMENTED` only after bearer
+authentication and its capability and principal checks pass. No activation or
+deprecation behavior and no success data is claimed for those two operations.
+Later slices implement them behind the same routes.
 
 ## Operations
 
@@ -63,8 +72,9 @@ enforced by a handler:
 ## Response and error contract
 
 Successful resource responses use `{ "data": ... }`; list responses use
-`{ "data": [...], "pagination": ... }`. Each of the seven mutation
-operations documents `501 NOT_IMPLEMENTED` in the standard error envelope, for example:
+`{ "data": [...], "pagination": ... }`. Each of the two remaining mutation
+operations (`activateBillOfMaterial` and `deprecateBillOfMaterial`) documents
+`501 NOT_IMPLEMENTED` in the standard error envelope, for example:
 
 ```json
 {

@@ -3,12 +3,17 @@ info:
   title: Literp Manufacturing BOM API
   description: |
     Organization-wide bill-of-material definition and lifecycle operations.
-    This contract publishes nine operations. listBillsOfMaterial and
-    getBillOfMaterial are implemented read operations that return 200 or 404
-    after authentication and capability checks. The seven mutation operations
-    remain authenticated placeholders that return 501 NOT_IMPLEMENTED after
-    authentication and capability checks; no mutation behavior, persistence,
-    or success data is claimed by this contract.
+    This contract publishes nine operations. Seven operations are implemented:
+    listBillsOfMaterial and getBillOfMaterial are read operations that return
+    200 or 404 after authentication and capability checks;
+    createBillOfMaterial and updateBillOfMaterial are draft write operations
+    that return 201 or 200 after authentication, capability, and principal
+    checks; and addBillOfMaterialLine, updateBillOfMaterialLine, and
+    removeBillOfMaterialLine are draft line writes that return 201, 200, or 204
+    after the same checks. The two remaining mutation operations
+    (activateBillOfMaterial and deprecateBillOfMaterial) remain authenticated
+    placeholders that return 501 NOT_IMPLEMENTED after authentication and
+    capability checks.
   version: 0.0.1
 
 servers:
@@ -68,7 +73,7 @@ paths:
     post:
       tags: [Manufacturing BOM]
       summary: Create a draft bill of material
-      description: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice. Intended to create one DRAFT definition for an active STOCK product with a client-selected positive version.
+      description: Creates one DRAFT definition for an active STOCK product with a client-selected positive version. Requires Idempotency-Key; a retry with the same key and payload returns the stored 201 response, and the same key with a different payload returns 409. Human principals with manufacturing.bom.write only.
       operationId: createBillOfMaterial
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -94,12 +99,12 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
 
   /manufacturing/boms/{bomId}:
     parameters:
@@ -130,7 +135,7 @@ paths:
     put:
       tags: [Manufacturing BOM]
       summary: Update a draft bill of material identity
-      description: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice. Intended to replace only the product and version identity of an unreferenced DRAFT definition.
+      description: Replaces only the product and version identity of an unreferenced DRAFT definition. Returns 200 with the definition and its lines; an unchanged identity is a no-op that writes nothing. Returns 409 when the definition is not DRAFT or a work order references it, and 404 when the bill of material or the product does not exist.
       operationId: updateBillOfMaterial
       requestBody:
         required: true
@@ -160,8 +165,6 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
 
   /manufacturing/boms/{bomId}/activate:
     parameters:
@@ -229,7 +232,7 @@ paths:
     post:
       tags: [Manufacturing BOM]
       summary: Add a draft bill of material line
-      description: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice. Intended to add one component line to an unreferenced DRAFT definition.
+      description: Adds one component line to an unreferenced DRAFT definition for an active STOCK component. Requires Idempotency-Key; a retry with the same key and payload returns the stored 201 response, and the same key with a different payload returns 409. The server derives componentSku, and clients cannot submit it. Human principals with manufacturing.bom.write only.
       operationId: addBillOfMaterialLine
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -263,8 +266,6 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
 
   /manufacturing/boms/{bomId}/lines/{bomLineId}:
     parameters:
@@ -273,7 +274,7 @@ paths:
     put:
       tags: [Manufacturing BOM]
       summary: Update a draft bill of material line
-      description: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice. Intended to replace quantity, scrap, and sequence while the component identity stays immutable.
+      description: Replaces quantityPerUnit, scrapPercentage, and sequence on a line of an unreferenced DRAFT definition. The component identity stays immutable, so a body containing componentProductId is rejected. An unchanged line is a no-op that writes nothing. Returns 200 with the line, 409 when the definition is not DRAFT or a work order references it, and 404 when the bill of material or line does not exist. Human principals with manufacturing.bom.write only.
       operationId: updateBillOfMaterialLine
       requestBody:
         required: true
@@ -304,17 +305,17 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
 
     delete:
       tags: [Manufacturing BOM]
       summary: Remove a draft bill of material line
-      description: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice. Intended to remove a line only from an unreferenced DRAFT definition.
+      description: Removes one line from an unreferenced DRAFT definition. Returns 204 when the line is removed; a repeated request for a line that no longer exists on an editable definition also returns 204. Returns 409 when the definition is not DRAFT or a work order references it, and 404 when the bill of material does not exist. Human principals with manufacturing.bom.write only.
       operationId: removeBillOfMaterialLine
       responses:
         '204':
           description: Draft bill of material line removed.
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -325,8 +326,6 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
 
 components:
   parameters:

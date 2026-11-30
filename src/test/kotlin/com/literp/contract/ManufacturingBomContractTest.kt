@@ -46,10 +46,11 @@ class ManufacturingBomContractTest {
                 document.contains("request: ${request.method} ${request.contractPath}"),
                 "${request.fileName} must document its method and contract path"
             )
-            if (request.operationId in IMPLEMENTED_READ_OPERATIONS) {
+            val implementedPhrase = IMPLEMENTED_OPERATION_PHRASES[request.operationId]
+            if (implementedPhrase != null) {
                 assertTrue(
-                    document.contains("Implemented read-only operation"),
-                    "${request.fileName} must document the implemented read behavior"
+                    document.contains(implementedPhrase),
+                    "${request.fileName} must document the implemented behavior"
                 )
                 assertFalse(
                     document.contains("501 NOT_IMPLEMENTED"),
@@ -92,8 +93,9 @@ class ManufacturingBomContractTest {
             val operation = requireNotNull(published["${request.method} ${request.contractPath}"])
             assertEquals(request.operationId, operation.getString("operationId"))
             val responses = operation.getJsonObject("responses")
-            if (request.operationId in IMPLEMENTED_READ_OPERATIONS) {
-                assertTrue(responses.containsKey("200"), "${request.operationId} must document its 200 response")
+            if (request.operationId in IMPLEMENTED_OPERATION_PHRASES) {
+                val successCode = IMPLEMENTED_SUCCESS_CODES.getValue(request.operationId)
+                assertTrue(responses.containsKey(successCode), "${request.operationId} must document its $successCode response")
                 assertFalse(responses.containsKey("501"), "${request.operationId} must not document a placeholder")
             } else {
                 assertTrue(
@@ -101,9 +103,8 @@ class ManufacturingBomContractTest {
                     "${request.operationId} must document 501 NOT_IMPLEMENTED"
                 )
             }
-            if (request.operationId == "getBillOfMaterial") {
-                assertTrue(responses.containsKey("400"), "getBillOfMaterial must document 400 for an invalid bomId")
-                assertTrue(responses.containsKey("404"), "getBillOfMaterial must document 404 for a missing bill of material")
+            REQUIRED_ERROR_RESPONSES[request.operationId]?.forEach { code ->
+                assertTrue(responses.containsKey(code), "${request.operationId} must document $code")
             }
         }
     }
@@ -120,7 +121,32 @@ class ManufacturingBomContractTest {
         val COLLECTION_DIRECTORY: Path = Path.of("api_collections/Literp")
         val JSON_SPEC: Path = Path.of("api_collections/open_api_spec/manufacturing-bom.json")
         val HTTP_METHODS = setOf("get", "post", "put", "patch", "delete")
-        val IMPLEMENTED_READ_OPERATIONS = setOf("listBillsOfMaterial", "getBillOfMaterial")
+        val IMPLEMENTED_OPERATION_PHRASES = mapOf(
+            "listBillsOfMaterial" to "Implemented read-only operation",
+            "getBillOfMaterial" to "Implemented read-only operation",
+            "createBillOfMaterial" to "Implemented draft write",
+            "updateBillOfMaterial" to "Implemented draft write",
+            "addBillOfMaterialLine" to "Implemented draft write",
+            "updateBillOfMaterialLine" to "Implemented draft write",
+            "removeBillOfMaterialLine" to "Implemented draft write"
+        )
+        val IMPLEMENTED_SUCCESS_CODES = mapOf(
+            "listBillsOfMaterial" to "200",
+            "getBillOfMaterial" to "200",
+            "createBillOfMaterial" to "201",
+            "updateBillOfMaterial" to "200",
+            "addBillOfMaterialLine" to "201",
+            "updateBillOfMaterialLine" to "200",
+            "removeBillOfMaterialLine" to "204"
+        )
+        val REQUIRED_ERROR_RESPONSES = mapOf(
+            "getBillOfMaterial" to listOf("400", "404"),
+            "createBillOfMaterial" to listOf("400", "404", "409"),
+            "updateBillOfMaterial" to listOf("400", "404", "409"),
+            "addBillOfMaterialLine" to listOf("400", "404", "409"),
+            "updateBillOfMaterialLine" to listOf("400", "404", "409"),
+            "removeBillOfMaterialLine" to listOf("400", "404", "409")
+        )
 
         val BRUNO_REQUESTS = listOf(
             BrunoRequest("Bom-Manufacturing-List.bru", "listBillsOfMaterial", "GET", "/api/v1/manufacturing/boms", "/api/v1/manufacturing/boms"),
