@@ -1,21 +1,96 @@
 package com.literp.verticle.handler
 
 import com.literp.security.AuthenticatedPrincipal
+import com.literp.service.manufacturing.ManufacturingWorkOrderService
+import io.vertx.core.json.JsonArray
+import io.vertx.core.json.JsonObject
+import io.vertx.openapi.validation.ValidatedRequest
 import io.vertx.rxjava3.ext.web.RoutingContext
+import io.vertx.rxjava3.ext.web.openapi.router.RouterBuilder
+import io.vertx.serviceproxy.ServiceException
 
 /**
- * Task 05.5 Chunk 1 placeholders. Every operation returns 501 NOT_IMPLEMENTED only after the
- * authentication, capability, eligibility, and grant-presence checks that run before this handler.
- * No service, repository, or database call is made, and no success-shaped response is returned.
- * No path, body, or principal value is echoed into the response.
+ * Task 05.5 Chunk 4 work-order handler. The four reads call the service proxy with the trusted
+ * location grant set stored by [ManufacturingScopeHandler]. planWorkOrder calls the proxy with the
+ * trusted principal subject, issuer, organization, and grant set. The other five writes remain
+ * placeholders: they return 501 NOT_IMPLEMENTED only after the checks that run before this handler,
+ * and make no service call. No success-shaped response is returned, and no path, body, or principal
+ * value is echoed.
  */
-class ManufacturingWorkOrderHandler : BaseHandler(ManufacturingWorkOrderHandler::class.java) {
+class ManufacturingWorkOrderHandler(
+    private val manufacturingWorkOrderService: ManufacturingWorkOrderService
+) : BaseHandler(ManufacturingWorkOrderHandler::class.java) {
 
-    fun listWorkOrders(context: RoutingContext) = respondNotImplemented(context)
+    fun listWorkOrders(context: RoutingContext) {
+        val query = parseListQuery(context, DEFAULT_WORK_ORDER_SORT, WORK_ORDER_SORT_FIELDS) ?: return
+        val locationId = context.queryParam("locationId").firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val productId = context.queryParam("productId").firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val status = context.queryParam("status").firstOrNull()?.trim()
+        if (status != null && status !in WORK_ORDER_STATUSES) {
+            putErrorResponse(context, 400, WORK_ORDER_STATUS_MESSAGE)
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
 
-    fun planWorkOrder(context: RoutingContext) = respondNotImplemented(context)
+        manufacturingWorkOrderService.listWorkOrders(
+            query.page,
+            query.size,
+            query.sort,
+            locationId,
+            productId,
+            status,
+            JsonArray(authorizedLocationIds.toList())
+        )
+            .onSuccess { result -> putSuccessEnvelopeResponse(context, 200, result) }
+            .onFailure { error ->
+                putWorkOrderReadFailure(context, error, "Failed to list work orders", WORK_ORDER_NOT_FOUND_MESSAGE)
+            }
+    }
 
-    fun getWorkOrder(context: RoutingContext) = respondNotImplemented(context)
+    fun planWorkOrder(context: RoutingContext) {
+        val principal = authenticatedPrincipal(context) ?: return
+        val idempotencyKey = context.request().getHeader("Idempotency-Key")?.trim()
+        if (idempotencyKey.isNullOrEmpty()) {
+            putErrorResponse(context, 400, "Idempotency-Key is required")
+            return
+        }
+        if (idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            putErrorResponse(context, 400, "Idempotency-Key must be 1 to $MAX_IDEMPOTENCY_KEY_LENGTH characters")
+            return
+        }
+        val payload = requestBody(context)
+        if (payload == null) {
+            putErrorResponse(context, 400, "Request body must be a JSON object")
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
+
+        manufacturingWorkOrderService.planWorkOrder(
+            payload,
+            idempotencyKey,
+            principal.subject,
+            principal.issuer,
+            principal.organizationId,
+            JsonArray(authorizedLocationIds.toList())
+        )
+            .onSuccess { result -> putSuccessResponse(context, 201, result) }
+            .onFailure { error -> putWorkOrderWriteFailure(context, error, "Failed to plan work order") }
+    }
+
+    fun getWorkOrder(context: RoutingContext) {
+        val workOrderId = context.pathParam("workOrderId")?.trim()
+        if (workOrderId.isNullOrEmpty()) {
+            putErrorResponse(context, 400, "workOrderId is required")
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
+
+        manufacturingWorkOrderService.getWorkOrder(workOrderId, JsonArray(authorizedLocationIds.toList()))
+            .onSuccess { result -> putSuccessResponse(context, 200, result) }
+            .onFailure { error ->
+                putWorkOrderReadFailure(context, error, "Failed to get work order", WORK_ORDER_NOT_FOUND_MESSAGE)
+            }
+    }
 
     fun startWorkOrder(context: RoutingContext) = respondNotImplemented(context)
 
@@ -23,13 +98,103 @@ class ManufacturingWorkOrderHandler : BaseHandler(ManufacturingWorkOrderHandler:
 
     fun cancelWorkOrder(context: RoutingContext) = respondNotImplemented(context)
 
-    fun listProductionRuns(context: RoutingContext) = respondNotImplemented(context)
+    fun listProductionRuns(context: RoutingContext) {
+        val workOrderId = context.pathParam("workOrderId")?.trim()
+        if (workOrderId.isNullOrEmpty()) {
+            putErrorResponse(context, 400, "workOrderId is required")
+            return
+        }
+        val query = parseListQuery(context, DEFAULT_RUN_SORT, RUN_SORT_FIELDS) ?: return
+        val status = context.queryParam("status").firstOrNull()?.trim()
+        if (status != null && status !in RUN_STATUSES) {
+            putErrorResponse(context, 400, RUN_STATUS_MESSAGE)
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
 
-    fun getProductionRun(context: RoutingContext) = respondNotImplemented(context)
+        manufacturingWorkOrderService.listProductionRuns(
+            workOrderId,
+            query.page,
+            query.size,
+            query.sort,
+            status,
+            JsonArray(authorizedLocationIds.toList())
+        )
+            .onSuccess { result -> putSuccessEnvelopeResponse(context, 200, result) }
+            .onFailure { error ->
+                putWorkOrderReadFailure(context, error, "Failed to list production runs", WORK_ORDER_NOT_FOUND_MESSAGE)
+            }
+    }
+
+    fun getProductionRun(context: RoutingContext) {
+        val workOrderId = context.pathParam("workOrderId")?.trim()
+        val runId = context.pathParam("runId")?.trim()
+        if (workOrderId.isNullOrEmpty() || runId.isNullOrEmpty()) {
+            putErrorResponse(context, 400, "workOrderId and runId are required")
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
+
+        manufacturingWorkOrderService.getProductionRun(workOrderId, runId, JsonArray(authorizedLocationIds.toList()))
+            .onSuccess { result -> putSuccessResponse(context, 200, result) }
+            .onFailure { error ->
+                putWorkOrderReadFailure(context, error, "Failed to get production run", RUN_NOT_FOUND_MESSAGE)
+            }
+    }
 
     fun startProductionRun(context: RoutingContext) = respondNotImplemented(context)
 
     fun completeProductionRun(context: RoutingContext) = respondNotImplemented(context)
+
+    private fun authorizedLocationIds(context: RoutingContext): Set<String>? {
+        val locationIds = context.get<Set<String>>(MANUFACTURING_AUTHORIZED_LOCATION_IDS_CONTEXT_KEY)
+        if (locationIds.isNullOrEmpty()) {
+            putErrorResponse(context, 403, "Forbidden", SecurityFailureCodes.FORBIDDEN)
+            return null
+        }
+        return locationIds
+    }
+
+    private fun putWorkOrderReadFailure(
+        context: RoutingContext,
+        error: Throwable,
+        internalErrorMessage: String,
+        notFoundMessage: String
+    ) {
+        if (error is ServiceException && error.failureCode() == 404) {
+            putErrorResponse(context, 404, notFoundMessage)
+        } else {
+            putMappedErrorResponse(
+                context = context,
+                error = error,
+                internalErrorMessage = internalErrorMessage,
+                validationMessage = "Invalid manufacturing work-order request",
+                conflictMessage = "Manufacturing work-order request conflicts with current state"
+            )
+        }
+    }
+
+    private fun requestBody(context: RoutingContext): JsonObject? {
+        val validatedRequest = context.get<ValidatedRequest>(RouterBuilder.KEY_META_DATA_VALIDATED_REQUEST)
+        return validatedRequest?.body?.jsonObject
+            ?: runCatching { context.body().asJsonObject() }.getOrNull()
+    }
+
+    private fun putWorkOrderWriteFailure(context: RoutingContext, error: Throwable, internalErrorMessage: String) {
+        if (error is ServiceException && error.failureCode() == 403) {
+            putErrorResponse(context, 403, "Forbidden", SecurityFailureCodes.FORBIDDEN)
+        } else if (error is ServiceException && error.failureCode() in WORK_ORDER_WRITE_FAILURE_CODES) {
+            putErrorResponse(context, error.failureCode(), error.message)
+        } else {
+            putMappedErrorResponse(
+                context = context,
+                error = error,
+                internalErrorMessage = internalErrorMessage,
+                validationMessage = "Invalid manufacturing work-order request",
+                conflictMessage = "Manufacturing work-order request conflicts with current state"
+            )
+        }
+    }
 
     private fun respondNotImplemented(context: RoutingContext) {
         authenticatedPrincipal(context) ?: return
@@ -53,5 +218,17 @@ class ManufacturingWorkOrderHandler : BaseHandler(ManufacturingWorkOrderHandler:
 
     private companion object {
         const val NOT_IMPLEMENTED_ERROR_CODE = "NOT_IMPLEMENTED"
+        const val MAX_IDEMPOTENCY_KEY_LENGTH = 128
+        val WORK_ORDER_WRITE_FAILURE_CODES = setOf(400, 404, 409)
+        const val DEFAULT_WORK_ORDER_SORT = "workOrderNumber,asc"
+        const val DEFAULT_RUN_SORT = "runDate,asc"
+        const val WORK_ORDER_NOT_FOUND_MESSAGE = "Work order not found"
+        const val RUN_NOT_FOUND_MESSAGE = "Production run not found"
+        const val WORK_ORDER_STATUS_MESSAGE = "status must be PLANNED, IN_PROGRESS, COMPLETED, or CANCELLED"
+        const val RUN_STATUS_MESSAGE = "status must be IN_PROGRESS or COMPLETED"
+        val WORK_ORDER_SORT_FIELDS = setOf("workOrderNumber", "plannedStart", "status")
+        val WORK_ORDER_STATUSES = setOf("PLANNED", "IN_PROGRESS", "COMPLETED", "CANCELLED")
+        val RUN_SORT_FIELDS = setOf("runDate", "status")
+        val RUN_STATUSES = setOf("IN_PROGRESS", "COMPLETED")
     }
 }

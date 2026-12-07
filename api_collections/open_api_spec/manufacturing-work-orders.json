@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Literp Manufacturing Work Order API",
-    "description": "Organization-wide work-order and production-run operations.\nThis contract publishes ten operations. In Task 05.5 Chunk 1 every operation is a\nplaceholder: it returns 501 NOT_IMPLEMENTED only after bearer authentication, exact\ncapability, principal eligibility, and location-grant presence checks. No operation\npersists data, reserves a command key, or returns a success response. Resource-level\nlocation predicates arrive with the implementing chunks.\n",
+    "description": "Organization-wide work-order and production-run operations.\nThis contract publishes ten operations. In Task 05.5 Chunk 3 the four read operations\n(listWorkOrders, getWorkOrder, listProductionRuns, getProductionRun) return scoped data after\nbearer authentication, exact capability, and location-grant checks. Read results are restricted\nin SQL to the caller's authorized production locations, and a missing or out-of-scope resource\nreturns 404. In Task 05.5 Chunk 4 planWorkOrder is implemented: after the same checks it creates one\nPLANNED work order from an ACTIVE bill of material, with one event and one command-ledger row, and returns 201.\nThe other five write operations remain placeholders: they return 501 NOT_IMPLEMENTED only\nafter those checks, persist nothing, reserve no command key, and return no success response.\n",
     "version": "0.0.1"
   },
   "servers": [
@@ -23,7 +23,7 @@
           "Manufacturing Work Order"
         ],
         "summary": "List work orders",
-        "description": "Placeholder. Returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. The location grant filter is applied when the operation is implemented.",
+        "description": "Returns a page of work orders in the caller's authorized production locations. A locationId filter outside the caller's grants is refused with 403. Each item carries an aggregate summary over completed runs only.",
         "operationId": "listWorkOrders",
         "parameters": [
           {
@@ -48,9 +48,18 @@
             }
           },
           {
+            "name": "sort",
+            "in": "query",
+            "description": "Sort as field,asc or field,desc. Allowed fields are workOrderNumber, plannedStart, and status. The work-order identifier breaks ties.",
+            "schema": {
+              "type": "string",
+              "default": "workOrderNumber,asc"
+            }
+          },
+          {
             "name": "locationId",
             "in": "query",
-            "description": "Optional production location filter.",
+            "description": "Optional production location filter. Must be one of the caller's authorized locations.",
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -81,6 +90,9 @@
           }
         ],
         "responses": {
+          "200": {
+            "$ref": "#/components/responses/WorkOrderListOk"
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -89,9 +101,6 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
-          },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
           }
         }
       },
@@ -100,7 +109,7 @@
           "Manufacturing Work Order"
         ],
         "summary": "Plan a work order",
-        "description": "Placeholder. Validates the planning body and the required Idempotency-Key, then returns 501 NOT_IMPLEMENTED after authentication, capability, and authorized-location checks. No work order is created and no command key is reserved.",
+        "description": "Creates one PLANNED work order from an ACTIVE bill of material in an authorized PRODUCTION location. Requires Idempotency-Key. The same key with the same payload replays the saved 201 body; the same key with a different payload returns 409. The finished product and the execution snapshot are derived from the bill of material and cannot be supplied by the client. Writes one work order, one event, and one command-ledger row; no stock, reservation, or payment row is written.",
         "operationId": "planWorkOrder",
         "parameters": [
           {
@@ -118,6 +127,9 @@
           }
         },
         "responses": {
+          "201": {
+            "$ref": "#/components/responses/WorkOrderCreated"
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -127,8 +139,11 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
+          "404": {
+            "$ref": "#/components/responses/ReferenceNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -144,9 +159,12 @@
           "Manufacturing Work Order"
         ],
         "summary": "Get a work order",
-        "description": "Placeholder. Returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. The work-order location predicate is applied in SQL when the operation is implemented.",
+        "description": "Returns one work order in an authorized production location. The work-order location predicate is applied in SQL. A missing or out-of-scope work order returns 404 with no foreign metadata. The summary is computed over completed runs only.",
         "operationId": "getWorkOrder",
         "responses": {
+          "200": {
+            "$ref": "#/components/responses/WorkOrderOk"
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -156,8 +174,8 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
+          "404": {
+            "$ref": "#/components/responses/ResourceNotFound"
           }
         }
       }
@@ -305,7 +323,7 @@
           "Manufacturing Production Run"
         ],
         "summary": "List production runs",
-        "description": "Placeholder. Returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. Runs are listed only through their parent work order.",
+        "description": "Returns a page of production runs of one authorized work order. Runs are listed only through their parent work order. A missing or out-of-scope work order returns 404.",
         "operationId": "listProductionRuns",
         "parameters": [
           {
@@ -330,6 +348,15 @@
             }
           },
           {
+            "name": "sort",
+            "in": "query",
+            "description": "Sort as field,asc or field,desc. Allowed fields are runDate and status. The run identifier breaks ties.",
+            "schema": {
+              "type": "string",
+              "default": "runDate,asc"
+            }
+          },
+          {
             "name": "status",
             "in": "query",
             "description": "Optional run status filter.",
@@ -343,6 +370,9 @@
           }
         ],
         "responses": {
+          "200": {
+            "$ref": "#/components/responses/ProductionRunListOk"
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -352,8 +382,8 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
+          "404": {
+            "$ref": "#/components/responses/ResourceNotFound"
           }
         }
       },
@@ -409,9 +439,12 @@
           "Manufacturing Production Run"
         ],
         "summary": "Get a production run",
-        "description": "Placeholder. The run is scoped through its parent work order when implemented, so a run identifier alone is never sufficient. Returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks.",
+        "description": "Returns one production run of an authorized work order. The run is scoped through its parent work order in SQL, so a run identifier alone is never sufficient. A missing run, or a run whose workOrderId and runId pair does not match, returns 404.",
         "operationId": "getProductionRun",
         "responses": {
+          "200": {
+            "$ref": "#/components/responses/ProductionRunOk"
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -421,8 +454,8 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
+          "404": {
+            "$ref": "#/components/responses/ResourceNotFound"
           }
         }
       }
@@ -560,12 +593,12 @@
           "bomId": {
             "type": "string",
             "format": "uuid",
-            "description": "Bill of material identifier. Must reference an ACTIVE definition when the operation is implemented."
+            "description": "Bill of material identifier. Must reference an ACTIVE definition with at least one line."
           },
           "locationId": {
             "type": "string",
             "format": "uuid",
-            "description": "Production location identifier. Must be an authorized PRODUCTION location when the operation is implemented."
+            "description": "Production location identifier. Must be an authorized, active PRODUCTION location."
           },
           "plannedQuantity": {
             "$ref": "#/components/schemas/DecimalQuantity"
@@ -578,7 +611,7 @@
           "plannedEnd": {
             "type": "string",
             "format": "date-time",
-            "description": "RFC 3339 timestamp with an explicit offset. Must not precede plannedStart. Normalized to UTC."
+            "description": "RFC 3339 timestamp with an explicit offset. Must be strictly after plannedStart; equal times are refused. Normalized to UTC."
           },
           "notes": {
             "type": "string",
@@ -626,6 +659,346 @@
         "description": "Canonical empty command body. An omitted body and an empty object have the same meaning. No property is accepted.",
         "additionalProperties": false,
         "properties": {}
+      },
+      "Pagination": {
+        "type": "object",
+        "description": "Offset pagination metadata for a list response.",
+        "required": [
+          "page",
+          "size",
+          "totalElements",
+          "totalPages"
+        ],
+        "properties": {
+          "page": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "totalElements": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalPages": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordOrigin": {
+        "type": "string",
+        "enum": [
+          "LEGACY",
+          "API"
+        ],
+        "description": "LEGACY for records created before the API contract, whose provenance fields are null. API for records created through this API."
+      },
+      "WorkOrderSummary": {
+        "type": "object",
+        "description": "Aggregate over COMPLETED production runs only. IN_PROGRESS runs contribute to none of these values. Yield is weighted from totals, not averaged from run percentages.",
+        "required": [
+          "goodOutput",
+          "scrapOutput",
+          "attemptedOutput",
+          "yieldPercentage",
+          "planVariance"
+        ],
+        "properties": {
+          "goodOutput": {
+            "type": "number",
+            "description": "Sum of completed good output in the finished product's base unit."
+          },
+          "scrapOutput": {
+            "type": "number",
+            "description": "Sum of completed rejected output."
+          },
+          "attemptedOutput": {
+            "type": "number",
+            "description": "goodOutput plus scrapOutput."
+          },
+          "yieldPercentage": {
+            "type": "number",
+            "nullable": true,
+            "description": "100 times goodOutput divided by attemptedOutput, rounded HALF_UP to two decimal places. Null when attemptedOutput is zero."
+          },
+          "planVariance": {
+            "type": "number",
+            "description": "goodOutput minus plannedQuantity. This is distinct from quality yield."
+          }
+        }
+      },
+      "WorkOrder": {
+        "type": "object",
+        "description": "Work-order read model. Runs are not embedded; list them through the parent work order.",
+        "required": [
+          "workOrderId",
+          "workOrderNumber",
+          "productId",
+          "bomId",
+          "locationId",
+          "plannedQuantity",
+          "status",
+          "plannedStart",
+          "plannedEnd",
+          "recordOrigin",
+          "summary"
+        ],
+        "properties": {
+          "workOrderId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "workOrderNumber": {
+            "type": "string"
+          },
+          "productId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "bomId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "locationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "plannedQuantity": {
+            "type": "number",
+            "description": "Planned quantity in the finished product's base unit, with at most three decimal places."
+          },
+          "actualQuantity": {
+            "type": "number",
+            "nullable": true,
+            "description": "Null before terminal closure, as stored."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PLANNED",
+              "IN_PROGRESS",
+              "COMPLETED",
+              "CANCELLED"
+            ]
+          },
+          "plannedStart": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC RFC 3339 timestamp with a Z suffix."
+          },
+          "actualStart": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "plannedEnd": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "actualEnd": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "notes": {
+            "type": "string",
+            "nullable": true
+          },
+          "plannedBySubject": {
+            "type": "string",
+            "nullable": true
+          },
+          "plannedByIssuer": {
+            "type": "string",
+            "nullable": true
+          },
+          "startedBySubject": {
+            "type": "string",
+            "nullable": true
+          },
+          "startedByIssuer": {
+            "type": "string",
+            "nullable": true
+          },
+          "completedBySubject": {
+            "type": "string",
+            "nullable": true
+          },
+          "completedByIssuer": {
+            "type": "string",
+            "nullable": true
+          },
+          "cancelledBySubject": {
+            "type": "string",
+            "nullable": true
+          },
+          "cancelledByIssuer": {
+            "type": "string",
+            "nullable": true
+          },
+          "cancellationReason": {
+            "type": "string",
+            "nullable": true
+          },
+          "cancelledAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "recordOrigin": {
+            "$ref": "#/components/schemas/RecordOrigin"
+          },
+          "executionSnapshot": {
+            "nullable": true,
+            "description": "Returned as stored. Null for LEGACY records. Snapshot schema validation is not part of this read."
+          },
+          "summary": {
+            "$ref": "#/components/schemas/WorkOrderSummary"
+          }
+        }
+      },
+      "ProductionRun": {
+        "type": "object",
+        "description": "Production-run read model. Yield is null until the run is COMPLETED and when nothing was attempted.",
+        "required": [
+          "runId",
+          "workOrderId",
+          "status",
+          "runDate",
+          "outputQuantity",
+          "scrapQuantity",
+          "recordOrigin"
+        ],
+        "properties": {
+          "runId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "workOrderId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "IN_PROGRESS",
+              "COMPLETED"
+            ]
+          },
+          "runDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "operatorId": {
+            "type": "string",
+            "nullable": true,
+            "description": "Legacy operator label, preserved as stored. It is not an authenticated subject."
+          },
+          "startedBySubject": {
+            "type": "string",
+            "nullable": true
+          },
+          "startedByIssuer": {
+            "type": "string",
+            "nullable": true
+          },
+          "completedBySubject": {
+            "type": "string",
+            "nullable": true
+          },
+          "completedByIssuer": {
+            "type": "string",
+            "nullable": true
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "completedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "outputQuantity": {
+            "type": "number",
+            "description": "Good finished output. An IN_PROGRESS run shows its stored zero."
+          },
+          "scrapQuantity": {
+            "type": "number",
+            "description": "Rejected finished output. An IN_PROGRESS run shows its stored zero."
+          },
+          "yieldPercentage": {
+            "type": "number",
+            "nullable": true,
+            "description": "100 times outputQuantity divided by the sum of outputQuantity and scrapQuantity, rounded HALF_UP to two decimal places. Null until COMPLETED and when nothing was attempted."
+          },
+          "recordOrigin": {
+            "$ref": "#/components/schemas/RecordOrigin"
+          }
+        }
+      },
+      "WorkOrderResponse": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/WorkOrder"
+          }
+        }
+      },
+      "WorkOrderListResponse": {
+        "type": "object",
+        "required": [
+          "data",
+          "pagination"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkOrder"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        }
+      },
+      "ProductionRunResponse": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ProductionRun"
+          }
+        }
+      },
+      "ProductionRunListResponse": {
+        "type": "object",
+        "required": [
+          "data",
+          "pagination"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProductionRun"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        }
       }
     },
     "responses": {
@@ -697,6 +1070,104 @@
               "error": "Manufacturing work-order operation is not implemented",
               "errorCode": "NOT_IMPLEMENTED",
               "status": 501,
+              "errorId": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          }
+        }
+      },
+      "WorkOrderCreated": {
+        "description": "One newly planned work order. A replayed command returns the saved body of its first response.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/WorkOrderResponse"
+            }
+          }
+        }
+      },
+      "WorkOrderListOk": {
+        "description": "A page of work orders in the caller's authorized production locations.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/WorkOrderListResponse"
+            }
+          }
+        }
+      },
+      "WorkOrderOk": {
+        "description": "One work order in an authorized production location.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/WorkOrderResponse"
+            }
+          }
+        }
+      },
+      "ProductionRunListOk": {
+        "description": "A page of production runs of one authorized work order.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProductionRunListResponse"
+            }
+          }
+        }
+      },
+      "ProductionRunOk": {
+        "description": "One production run of an authorized work order.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProductionRunResponse"
+            }
+          }
+        }
+      },
+      "ResourceNotFound": {
+        "description": "The work order or production run does not exist, or is outside the caller's authorized locations. Both cases return the same response and reveal no foreign metadata.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": "Work order not found",
+              "errorCode": "RESOURCE_NOT_FOUND",
+              "status": 404,
+              "errorId": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          }
+        }
+      },
+      "ReferenceNotFound": {
+        "description": "The bill of material, finished product, or location named in a plan request does not exist. The response names the kind of resource only and does not echo the identifier.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": "Bill of material not found",
+              "errorCode": "RESOURCE_NOT_FOUND",
+              "status": 404,
+              "errorId": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "The request conflicts with current state. The Idempotency-Key was reused with a different payload, the bill of material is not ACTIVE or has no lines, the finished product is not an active STOCK product, the location is not an active PRODUCTION location, or the work-order number collides. No partial state is kept.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": "Bill of material is not ACTIVE",
+              "errorCode": "CONFLICT",
+              "status": 409,
               "errorId": "550e8400-e29b-41d4-a716-446655440000"
             }
           }

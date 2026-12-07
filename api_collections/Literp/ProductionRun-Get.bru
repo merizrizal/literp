@@ -12,7 +12,7 @@ get {
 docs {
   operationId: getProductionRun
   request: GET /api/v1/manufacturing/work-orders/{workOrderId}/runs/{runId}
-  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. No persistence.
+  status: Implemented read (Task 05.5 Chunk 3). Returns 200 with the scoped run after authentication, capability, and location-grant checks. A missing run or a mismatched workOrderId and runId pair returns 404. Read only; no persistence.
 }
 
 settings {

@@ -3,21 +3,30 @@ package com.literp.verticle
 import com.literp.common.ErrorCodes
 import com.literp.test.HttpResult
 import com.literp.test.HttpTestSupport
+import com.literp.test.ManufacturingWorkOrderReadFixtures
 import com.literp.test.SecurityTestFixture
+import com.literp.test.TestDatabase
 import io.vertx.core.Vertx
 import io.vertx.core.json.JsonObject
+import io.vertx.rxjava3.sqlclient.Pool
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import io.vertx.rxjava3.core.Vertx as RxVertx
 
 /**
- * Task 05.5 Chunk 1 placeholder coverage. This class deliberately does not use [com.literp.test.TestDatabase]:
- * the placeholders issue no SQL, so the test runs without touching any database.
+ * Task 05.5 HTTP coverage. planWorkOrder is the implemented command (Chunk 4). The other five writes stay
+ * placeholders (501 after authentication, capability, eligibility and grant checks). The four reads run
+ * through the production router and service proxy.
+ * Database-backed read tests need the confirmed literp_task055_<UTC14> database in both
+ * LITERP_TEST_PG_DATABASE and LITERP_PG_DATABASE (G3-B/G3-C). Without it they skip with a reason.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ManufacturingWorkOrderHttpIntegrationTest {
@@ -26,6 +35,9 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     private lateinit var deploymentId: String
     private lateinit var securityFixture: SecurityTestFixture
     private lateinit var http: HttpTestSupport
+    private var readPool: Pool? = null
+    private var readSeed: ManufacturingWorkOrderReadFixtures.Seed? = null
+    private var readApiFixtures: ManufacturingWorkOrderReadFixtures.ApiFixtures? = null
 
     @BeforeAll
     fun setUp() {
@@ -41,6 +53,10 @@ class ManufacturingWorkOrderHttpIntegrationTest {
 
     @AfterAll
     fun tearDown() {
+        readPool?.let { pool ->
+            ManufacturingWorkOrderReadFixtures.deleteApiFixtures(pool, readApiFixtures)
+            pool.rxClose().blockingAwait()
+        }
         if (::deploymentId.isInitialized && ::coreVertx.isInitialized) {
             coreVertx.undeploy(deploymentId)
                 .toCompletionStage()
@@ -56,8 +72,8 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
-    fun everyPlaceholderRejectsAnonymousRequestsWithChallengeAndEnvelope() {
-        endpoints().forEach { endpoint ->
+    fun everyWorkOrderOperationRejectsAnonymousRequestsWithChallengeAndEnvelope() {
+        allEndpoints().forEach { endpoint ->
             val response = http.request(endpoint.method, endpoint.path, endpoint.body, endpoint.headers(emptyMap()))
 
             assertEquals(401, response.status, "Expected anonymous ${endpoint.operationId} to be rejected")
@@ -67,8 +83,8 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
-    fun everyPlaceholderRefusesPrincipalsWithoutTheExactCapability() {
-        endpoints().forEach { endpoint ->
+    fun everyWorkOrderOperationRefusesPrincipalsWithoutTheExactCapability() {
+        allEndpoints().forEach { endpoint ->
             val withoutCapability = SecurityTestFixture.ALL_CAPABILITIES - endpoint.capability
             val auth = securityFixture.authorization(capabilities = withoutCapability)
 
@@ -80,8 +96,8 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
-    fun authorizedPrincipalsReceiveTheNotImplementedPlaceholderWithoutEchoingIdentifiers() {
-        endpoints().forEach { endpoint ->
+    fun authorizedPrincipalsReceiveTheNotImplementedPlaceholderForWritesWithoutEchoingIdentifiers() {
+        endpoints().filter { it.operationId != "planWorkOrder" }.forEach { endpoint ->
             val response = http.request(endpoint.method, endpoint.path, endpoint.body, endpoint.headers(authorized(endpoint)))
 
             assertNotImplemented(endpoint, response)
@@ -89,8 +105,8 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
-    fun resourceScopedPlaceholdersRefusePrincipalsWithoutLocationGrants() {
-        endpoints().forEach { endpoint ->
+    fun resourceScopedOperationsRefusePrincipalsWithoutLocationGrants() {
+        allEndpoints().forEach { endpoint ->
             val auth = securityFixture.authorization(
                 capabilities = setOf(endpoint.capability),
                 locationIds = emptySet(),
@@ -105,7 +121,7 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
-    fun runPlaceholdersRequireAHumanOperatorPrincipal() {
+    fun runCommandPlaceholdersRequireAHumanOperatorPrincipal() {
         endpoints().filter { it.operatorOnly }.forEach { endpoint ->
             val serviceOperator = securityFixture.authorization(
                 capabilities = setOf(endpoint.capability),
@@ -160,6 +176,202 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         HttpTestSupport.assertErrorEnvelope(requireNotNull(blankResponse.json), 400, ErrorCodes.VALIDATION_ERROR)
     }
 
+    @Test
+    fun planCreatesAPlannedOrderAndTheSameKeyReplaysItOrConflictsOnAChangedPayload() {
+        val fixtures = readFixtures()
+        val key = "plan-http-${UUID.randomUUID()}"
+        val auth = planAuth(setOf(fixtures.seed.locationId)) + (IDEMPOTENCY_KEY_HEADER to key)
+        val body = planRequestBody(fixtures.seed.bomId, fixtures.seed.locationId)
+
+        val created = http.request("POST", WORK_ORDERS, body, auth)
+
+        assertEquals(201, created.status, created.rawBody)
+        val data = requireNotNull(created.json).getJsonObject("data")
+        assertEquals("PLANNED", data.getString("status"))
+        assertEquals("API", data.getString("recordOrigin"))
+        assertEquals(fixtures.seed.locationId, data.getString("locationId"))
+        assertEquals(fixtures.seed.bomId, data.getString("bomId"))
+        assertTrue(Regex("^WO-[0-9]+$").matches(data.getString("workOrderNumber")))
+
+        // The replay carries its own request ID: the saved body is returned, and the response echoes the current ID.
+        val replayRequestId = UUID.randomUUID().toString()
+        val replay = http.request("POST", WORK_ORDERS, body, auth + ("X-Request-ID" to replayRequestId))
+        assertEquals(201, replay.status, replay.rawBody)
+        assertEquals(data.getString("workOrderId"), requireNotNull(replay.json).getJsonObject("data").getString("workOrderId"))
+        assertEquals(replayRequestId, replay.header("X-Request-ID"))
+
+        val changed = http.request("POST", WORK_ORDERS, planRequestBody(fixtures.seed.bomId, fixtures.seed.locationId, "11.000"), auth)
+        assertEquals(409, changed.status, changed.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(changed.json), 409, ErrorCodes.CONFLICT)
+    }
+
+    @Test
+    fun planRefusesALocationOutsideTheGrantAndAMissingLocation() {
+        val fixtures = readFixtures()
+        val auth = planAuth(setOf(fixtures.seed.locationId)) + (IDEMPOTENCY_KEY_HEADER to "plan-http-${UUID.randomUUID()}")
+
+        val outside = http.request("POST", WORK_ORDERS, planRequestBody(fixtures.seed.bomId, fixtures.seed.otherLocationId), auth)
+        assertEquals(403, outside.status, outside.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(outside.json), 403, ErrorCodes.FORBIDDEN)
+
+        val withoutLocation = planRequestBody(fixtures.seed.bomId, fixtures.seed.locationId).also { it.remove("locationId") }
+        val missing = http.request("POST", WORK_ORDERS, withoutLocation, auth)
+        assertEquals(400, missing.status, missing.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(missing.json), 400, ErrorCodes.VALIDATION_ERROR)
+    }
+
+    @Test
+    fun planWithAnUnknownBillOfMaterialIsNotFoundWithoutEchoingTheIdentifier() {
+        val fixtures = readFixtures()
+        val auth = planAuth(setOf(fixtures.seed.locationId)) + (IDEMPOTENCY_KEY_HEADER to "plan-http-${UUID.randomUUID()}")
+        val missing = UUID.randomUUID().toString()
+
+        val response = http.request("POST", WORK_ORDERS, planRequestBody(missing, fixtures.seed.locationId), auth)
+
+        assertEquals(404, response.status, response.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+        assertFalse(response.rawBody.contains(missing), "Not-found must not echo the identifier")
+    }
+
+    @Test
+    fun planRejectsAnOverlongIdempotencyKeyWith400() {
+        val fixtures = readFixtures()
+        val auth = planAuth(setOf(fixtures.seed.locationId)) + (IDEMPOTENCY_KEY_HEADER to "k".repeat(129))
+
+        val response = http.request("POST", WORK_ORDERS, planRequestBody(fixtures.seed.bomId, fixtures.seed.locationId), auth)
+
+        assertEquals(400, response.status, response.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 400, ErrorCodes.VALIDATION_ERROR)
+    }
+
+    @Test
+    fun listWorkOrdersReturnsAuthorizedRowsInThePaginationEnvelope() {
+        val fixtures = readFixtures()
+        val auth = readerAuth(setOf(fixtures.seed.locationId))
+
+        val response = http.request("GET", "$WORK_ORDERS?page=0&size=2", null, auth)
+
+        assertEquals(200, response.status, response.rawBody)
+        val json = requireNotNull(response.json)
+        val data = json.getJsonArray("data")
+        assertEquals(2, data.size())
+        assertEquals(2, json.getJsonObject("pagination").getInteger("size"))
+        assertTrue(json.getJsonObject("pagination").getLong("totalElements") >= 3L)
+        data.forEach { item -> assertEquals(fixtures.seed.locationId, (item as JsonObject).getString("locationId")) }
+    }
+
+    @Test
+    fun getWorkOrderReturnsSummaryAndRecordOriginForApiAndLegacyRows() {
+        val fixtures = readFixtures()
+        val auth = readerAuth(setOf(fixtures.seed.locationId))
+
+        val api = http.request("GET", "$WORK_ORDERS/${fixtures.api.inProgressWorkOrderId}", null, auth)
+        assertEquals(200, api.status, api.rawBody)
+        val apiData = requireNotNull(api.json).getJsonObject("data")
+        assertEquals("API", apiData.getString("recordOrigin"))
+        assertEquals("IN_PROGRESS", apiData.getString("status"))
+        val summary = apiData.getJsonObject("summary")
+        assertDecimal("11.000", summary.number("goodOutput"))
+        assertDecimal("13.000", summary.number("attemptedOutput"))
+        assertDecimal("84.62", summary.number("yieldPercentage"))
+        assertDecimal("1.000", summary.number("planVariance"))
+
+        val legacy = http.request("GET", "$WORK_ORDERS/${fixtures.seed.legacyWorkOrderId}", null, auth)
+        assertEquals(200, legacy.status, legacy.rawBody)
+        val legacyData = requireNotNull(legacy.json).getJsonObject("data")
+        assertEquals("LEGACY", legacyData.getString("recordOrigin"))
+        assertNull(legacyData.getValue("executionSnapshot"))
+        assertNull(legacyData.getValue("startedBySubject"))
+    }
+
+    @Test
+    fun locationFilterOutsideTheGrantIsForbiddenAndInsideTheGrantIsAccepted() {
+        val fixtures = readFixtures()
+        val auth = readerAuth(setOf(fixtures.seed.locationId))
+
+        val outside = http.request("GET", "$WORK_ORDERS?locationId=${fixtures.seed.otherLocationId}", null, auth)
+        assertEquals(403, outside.status, outside.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(outside.json), 403, ErrorCodes.FORBIDDEN)
+
+        val inside = http.request("GET", "$WORK_ORDERS?locationId=${fixtures.seed.locationId}", null, auth)
+        assertEquals(200, inside.status, inside.rawBody)
+    }
+
+    @Test
+    fun crossLocationPrincipalSeesNothingAndGetsNotFoundForWorkOrdersAndRuns() {
+        val fixtures = readFixtures()
+        val auth = readerAuth(setOf(fixtures.seed.otherLocationId))
+
+        val list = http.request("GET", WORK_ORDERS, null, auth)
+        assertEquals(200, list.status, list.rawBody)
+        val rows = requireNotNull(list.json).getJsonArray("data")
+        assertTrue(rows.none { (it as JsonObject).getString("locationId") == fixtures.seed.locationId })
+
+        val workOrder = "$WORK_ORDERS/${fixtures.api.inProgressWorkOrderId}"
+        listOf(
+            "GET $workOrder",
+            "GET $workOrder/runs",
+            "GET $workOrder/runs/${fixtures.api.firstRunId}"
+        ).forEach { request ->
+            val (method, path) = request.split(" ", limit = 2)
+            val response = http.request(method, path, null, auth)
+            assertEquals(404, response.status, "Expected $request to be not found outside the grant: ${response.rawBody}")
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+            assertFalse(response.rawBody.contains(fixtures.api.inProgressWorkOrderId), "Not-found must not echo the identifier")
+        }
+    }
+
+    @Test
+    fun runReadsEnforceTheParentRunPairAndYieldShape() {
+        val fixtures = readFixtures()
+        val auth = readerAuth(setOf(fixtures.seed.locationId))
+        val parent = "$WORK_ORDERS/${fixtures.api.inProgressWorkOrderId}"
+
+        val runs = http.request("GET", "$parent/runs?page=0&size=20", null, auth)
+        assertEquals(200, runs.status, runs.rawBody)
+        assertEquals(3, requireNotNull(runs.json).getJsonArray("data").size())
+
+        val completed = http.request("GET", "$parent/runs/${fixtures.api.firstRunId}", null, auth)
+        assertEquals(200, completed.status, completed.rawBody)
+        assertDecimal("80.00", requireNotNull(completed.json).getJsonObject("data").number("yieldPercentage"))
+
+        val wrongParent = "$WORK_ORDERS/${fixtures.api.allScrapWorkOrderId}/runs/${fixtures.api.firstRunId}"
+        val mismatch = http.request("GET", wrongParent, null, auth)
+        assertEquals(404, mismatch.status, mismatch.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(mismatch.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+    }
+
+    @Test
+    fun unknownWorkOrderIsNotFoundWithoutEchoingTheIdentifier() {
+        val fixtures = readFixtures()
+        val auth = readerAuth(setOf(fixtures.seed.locationId))
+        val missing = UUID.randomUUID().toString()
+
+        val response = http.request("GET", "$WORK_ORDERS/$missing", null, auth)
+
+        assertEquals(404, response.status, response.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+        assertFalse(response.rawBody.contains(missing))
+    }
+
+    @Test
+    fun invalidPaginationSortAndStatusAreRejectedWith400() {
+        val fixtures = readFixtures()
+        val auth = readerAuth(setOf(fixtures.seed.locationId))
+        listOf(
+            "$WORK_ORDERS?size=0",
+            "$WORK_ORDERS?size=101",
+            "$WORK_ORDERS?page=-1",
+            "$WORK_ORDERS?sort=bogus,asc",
+            "$WORK_ORDERS?status=BOGUS",
+            "$WORK_ORDERS/${fixtures.api.inProgressWorkOrderId}/runs?status=DONE"
+        ).forEach { path ->
+            val response = http.request("GET", path, null, auth)
+            assertEquals(400, response.status, "Expected 400 for $path: ${response.rawBody}")
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 400, ErrorCodes.VALIDATION_ERROR)
+        }
+    }
+
     private fun assertNotImplemented(endpoint: Endpoint, response: HttpResult) {
         assertEquals(501, response.status, "Expected placeholder 501 for ${endpoint.operationId}: ${response.rawBody}")
         val json = requireNotNull(response.json)
@@ -177,6 +389,52 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         principalKind = "human"
     )
 
+    private fun planAuth(locationIds: Set<String>): Map<String, String> = securityFixture.authorization(
+        capabilities = setOf(PLAN_CAPABILITY),
+        locationIds = locationIds,
+        operator = false,
+        principalKind = "human"
+    )
+
+    private fun readerAuth(locationIds: Set<String>): Map<String, String> = securityFixture.authorization(
+        capabilities = setOf(WORK_ORDER_READ, RUN_READ),
+        locationIds = locationIds,
+        operator = true,
+        principalKind = "human"
+    )
+
+    /** Creates the disposable-database fixtures once, after the exact database name is confirmed (G3-B/G3-C). */
+    private fun readFixtures(): ReadFixtureSet {
+        val databaseName = ManufacturingWorkOrderReadFixtures.requireDisposableDatabase()
+        val existingPool = readPool
+        val existingSeed = readSeed
+        val existingFixtures = readApiFixtures
+        if (existingPool != null && existingSeed != null && existingFixtures != null) {
+            return ReadFixtureSet(existingSeed, existingFixtures)
+        }
+        val pool = TestDatabase.createPool(rxVertx)
+        readPool = pool
+        TestDatabase.assumeAvailable(pool)
+        ManufacturingWorkOrderReadFixtures.assertCurrentDatabase(pool, databaseName)
+        val seed = ManufacturingWorkOrderReadFixtures.loadSeed(pool)
+        readSeed = seed
+        val fixtures = ManufacturingWorkOrderReadFixtures.createApiFixtures(pool, seed)
+        readApiFixtures = fixtures
+        return ReadFixtureSet(seed, fixtures)
+    }
+
+    private data class ReadFixtureSet(
+        val seed: ManufacturingWorkOrderReadFixtures.Seed,
+        val api: ManufacturingWorkOrderReadFixtures.ApiFixtures
+    )
+
+    private fun JsonObject.number(key: String): BigDecimal? = getValue(key)?.let { BigDecimal(it.toString()) }
+
+    private fun assertDecimal(expected: String, actual: BigDecimal?) {
+        assertTrue(actual != null, "Expected $expected but was null")
+        assertEquals(0, BigDecimal(expected).compareTo(actual), "Expected $expected but was $actual")
+    }
+
     private fun planBody(): JsonObject = JsonObject()
         .put("bomId", UUID.randomUUID().toString())
         .put("locationId", securityFixture.locationId)
@@ -185,22 +443,25 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         .put("plannedEnd", "2027-01-16T08:00:00Z")
         .put("notes", "Sample planning note")
 
+    private fun planRequestBody(bomId: String, locationId: String, quantity: String = "10.000"): JsonObject = JsonObject()
+        .put("bomId", bomId)
+        .put("locationId", locationId)
+        .put("plannedQuantity", quantity)
+        .put("plannedStart", "2027-02-01T08:00:00Z")
+        .put("plannedEnd", "2027-02-02T08:00:00Z")
+
+    /** Six write operations. planWorkOrder is implemented (Chunk 4); the other five placeholders are the only 501 contract. */
     private fun endpoints(): List<Endpoint> {
         val workOrderId = UUID.randomUUID().toString()
         val runId = UUID.randomUUID().toString()
-        val workOrders = "/api/v1/manufacturing/work-orders"
-        val workOrder = "$workOrders/$workOrderId"
+        val workOrder = "$WORK_ORDERS/$workOrderId"
         val run = "$workOrder/runs/$runId"
 
         return listOf(
-            Endpoint("listWorkOrders", "GET", "$workOrders?page=0&size=20", "manufacturing.work-order.read", emptyList(), false, null, false),
-            Endpoint("planWorkOrder", "POST", workOrders, "manufacturing.work-order.plan", emptyList(), true, planBody(), false),
-            Endpoint("getWorkOrder", "GET", workOrder, "manufacturing.work-order.read", listOf(workOrderId), false, null, false),
+            Endpoint("planWorkOrder", "POST", WORK_ORDERS, "manufacturing.work-order.plan", emptyList(), true, planBody(), false),
             Endpoint("startWorkOrder", "POST", "$workOrder/start", "manufacturing.work-order.start", listOf(workOrderId), true, null, false),
             Endpoint("completeWorkOrder", "POST", "$workOrder/complete", "manufacturing.work-order.complete", listOf(workOrderId), true, null, false),
             Endpoint("cancelWorkOrder", "POST", "$workOrder/cancel", "manufacturing.work-order.cancel", listOf(workOrderId), true, JsonObject().put("reason", "Sample cancellation reason"), false),
-            Endpoint("listProductionRuns", "GET", "$workOrder/runs?page=0&size=20", "manufacturing.production-run.read", listOf(workOrderId), false, null, false),
-            Endpoint("getProductionRun", "GET", run, "manufacturing.production-run.read", listOf(workOrderId, runId), false, null, false),
             Endpoint("startProductionRun", "POST", "$workOrder/runs", "manufacturing.production-run.start", listOf(workOrderId), true, null, true),
             Endpoint(
                 "completeProductionRun",
@@ -214,6 +475,23 @@ class ManufacturingWorkOrderHttpIntegrationTest {
             )
         )
     }
+
+    /** The four implemented reads. They are still subject to authentication, capability and grant checks. */
+    private fun readEndpoints(): List<Endpoint> {
+        val workOrderId = UUID.randomUUID().toString()
+        val runId = UUID.randomUUID().toString()
+        val workOrder = "$WORK_ORDERS/$workOrderId"
+        val run = "$workOrder/runs/$runId"
+
+        return listOf(
+            Endpoint("listWorkOrders", "GET", "$WORK_ORDERS?page=0&size=20", "manufacturing.work-order.read", emptyList(), false, null, false),
+            Endpoint("getWorkOrder", "GET", workOrder, "manufacturing.work-order.read", listOf(workOrderId), false, null, false),
+            Endpoint("listProductionRuns", "GET", "$workOrder/runs?page=0&size=20", "manufacturing.production-run.read", listOf(workOrderId), false, null, false),
+            Endpoint("getProductionRun", "GET", run, "manufacturing.production-run.read", listOf(workOrderId, runId), false, null, false)
+        )
+    }
+
+    private fun allEndpoints(): List<Endpoint> = readEndpoints() + endpoints()
 
     private data class Endpoint(
         val operationId: String,
@@ -233,5 +511,9 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         const val NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
         const val IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
         const val IDEMPOTENCY_KEY_VALUE = "work-order-test-key-0001"
+        const val WORK_ORDERS = "/api/v1/manufacturing/work-orders"
+        const val WORK_ORDER_READ = "manufacturing.work-order.read"
+        const val RUN_READ = "manufacturing.production-run.read"
+        const val PLAN_CAPABILITY = "manufacturing.work-order.plan"
     }
 }

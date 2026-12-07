@@ -8,6 +8,7 @@ import com.literp.observability.RequestCorrelation
 import com.literp.service.RepositoryServiceTracing
 import com.literp.repository.LocationRepository
 import com.literp.repository.ManufacturingBomRepository
+import com.literp.repository.ManufacturingWorkOrderRepository
 import com.literp.repository.OrderProcessRepository
 import com.literp.repository.OrderScopeRepository
 import com.literp.repository.PosOperationsRepository
@@ -31,6 +32,8 @@ import com.literp.service.order.impl.OrderProcessServiceImpl
 import com.literp.service.pos.PosOperationsService
 import com.literp.service.manufacturing.ManufacturingBomService
 import com.literp.service.manufacturing.impl.ManufacturingBomServiceImpl
+import com.literp.service.manufacturing.ManufacturingWorkOrderService
+import com.literp.service.manufacturing.impl.ManufacturingWorkOrderServiceImpl
 import com.literp.service.pos.impl.PosOperationsServiceImpl
 import com.literp.verticle.handler.AuthenticatedActorAdapter
 import com.literp.verticle.handler.LocationHandler
@@ -83,6 +86,7 @@ class HttpServerVerticle(
     private lateinit var orderProcessRepository: OrderProcessRepository
     private lateinit var posOperationsRepository: PosOperationsRepository
     private lateinit var manufacturingBomRepository: ManufacturingBomRepository
+    private lateinit var manufacturingWorkOrderRepository: ManufacturingWorkOrderRepository
 
     private lateinit var securityHandler: SecurityHandler
     private lateinit var orderScopeHandler: OrderScopeHandler
@@ -102,6 +106,7 @@ class HttpServerVerticle(
     private fun orderProcessHandler(context: RoutingContext) = OrderProcessHandler(requestProxy(context, OrderProcessService::class.java, OrderProcessService.ADDRESS), actorAdapter)
     private fun posOperationsHandler(context: RoutingContext) = PosOperationsHandler(requestProxy(context, PosOperationsService::class.java, PosOperationsService.ADDRESS))
     private fun manufacturingBomHandler(context: RoutingContext) = ManufacturingBomHandler(requestProxy(context, ManufacturingBomService::class.java, ManufacturingBomService.ADDRESS))
+    private fun manufacturingWorkOrderHandler(context: RoutingContext) = ManufacturingWorkOrderHandler(requestProxy(context, ManufacturingWorkOrderService::class.java, ManufacturingWorkOrderService.ADDRESS))
     private val metrics = HttpMetrics()
 
     private data class ApiRouterBuilders(
@@ -137,6 +142,7 @@ class HttpServerVerticle(
         orderProcessRepository = OrderProcessRepository(pool)
         posOperationsRepository = PosOperationsRepository(pool)
         manufacturingBomRepository = ManufacturingBomRepository(pool)
+        manufacturingWorkOrderRepository = ManufacturingWorkOrderRepository(pool)
 
         RepositoryServiceTracing.register(coreVertx, UnitOfMeasureService::class.java, UnitOfMeasureService.ADDRESS, UnitOfMeasureServiceImpl(uomRepository), uomRepository)
         RepositoryServiceTracing.register(coreVertx, ProductService::class.java, ProductService.ADDRESS, ProductServiceImpl(productRepository), productRepository)
@@ -145,6 +151,7 @@ class HttpServerVerticle(
         RepositoryServiceTracing.register(coreVertx, OrderProcessService::class.java, OrderProcessService.ADDRESS, OrderProcessServiceImpl(orderProcessRepository), orderProcessRepository)
         RepositoryServiceTracing.register(coreVertx, PosOperationsService::class.java, PosOperationsService.ADDRESS, PosOperationsServiceImpl(posOperationsRepository), posOperationsRepository)
         RepositoryServiceTracing.register(coreVertx, ManufacturingBomService::class.java, ManufacturingBomService.ADDRESS, ManufacturingBomServiceImpl(manufacturingBomRepository), manufacturingBomRepository)
+        RepositoryServiceTracing.register(coreVertx, ManufacturingWorkOrderService::class.java, ManufacturingWorkOrderService.ADDRESS, ManufacturingWorkOrderServiceImpl(manufacturingWorkOrderRepository), manufacturingWorkOrderRepository)
 
         actorAdapter = AuthenticatedActorAdapter()
         orderScopeHandler = OrderScopeHandler(OrderScopeRepository(pool), actorAdapter)
@@ -477,43 +484,43 @@ class HttpServerVerticle(
         routerBuilder.getRoute("listWorkOrders")
             .addHandler(securityHandler.authorizeOperation("listWorkOrders"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().listWorkOrders(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).listWorkOrders(it) }
         routerBuilder.getRoute("planWorkOrder")
             .addHandler(securityHandler.authorizeOperation("planWorkOrder"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().planWorkOrder(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).planWorkOrder(it) }
         routerBuilder.getRoute("getWorkOrder")
             .addHandler(securityHandler.authorizeOperation("getWorkOrder"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().getWorkOrder(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).getWorkOrder(it) }
         routerBuilder.getRoute("startWorkOrder")
             .addHandler(securityHandler.authorizeOperation("startWorkOrder"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().startWorkOrder(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).startWorkOrder(it) }
         routerBuilder.getRoute("completeWorkOrder")
             .addHandler(securityHandler.authorizeOperation("completeWorkOrder"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().completeWorkOrder(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).completeWorkOrder(it) }
         routerBuilder.getRoute("cancelWorkOrder")
             .addHandler(securityHandler.authorizeOperation("cancelWorkOrder"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().cancelWorkOrder(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).cancelWorkOrder(it) }
         routerBuilder.getRoute("listProductionRuns")
             .addHandler(securityHandler.authorizeOperation("listProductionRuns"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().listProductionRuns(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).listProductionRuns(it) }
         routerBuilder.getRoute("getProductionRun")
             .addHandler(securityHandler.authorizeOperation("getProductionRun"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().getProductionRun(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).getProductionRun(it) }
         routerBuilder.getRoute("startProductionRun")
             .addHandler(securityHandler.authorizeOperation("startProductionRun"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().startProductionRun(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).startProductionRun(it) }
         routerBuilder.getRoute("completeProductionRun")
             .addHandler(securityHandler.authorizeOperation("completeProductionRun"))
             .addHandler(manufacturingScopeHandler::authorize)
-            .addHandler { ManufacturingWorkOrderHandler().completeProductionRun(it) }
+            .addHandler { manufacturingWorkOrderHandler(it).completeProductionRun(it) }
     }
 
     private fun getIndex(context: RoutingContext) {

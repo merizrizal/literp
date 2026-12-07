@@ -12,7 +12,7 @@ get {
 docs {
   operationId: listWorkOrders
   request: GET /api/v1/manufacturing/work-orders
-  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. No persistence.
+  status: Implemented read (Task 05.5 Chunk 3). Returns 200 with the scoped page after authentication, capability, and location-grant checks. A locationId outside the grant returns 403. Read only; no persistence.
 }
 
 settings {
