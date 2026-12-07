@@ -1,0 +1,21 @@
+meta {
+  name: Bom-Activate
+  type: http
+  seq: 53
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/boms/{{bomId}}/activate
+  auth: inherit
+}
+
+docs {
+  operationId: activateBillOfMaterial
+  request: POST /api/v1/manufacturing/boms/{bomId}/activate
+  status: Implemented lifecycle write; returns 200 after authentication and capability checks. Idempotency-Key is optional and is recorded with the lifecycle event.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

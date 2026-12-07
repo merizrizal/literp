@@ -134,8 +134,10 @@ class PosDowngradeSafetyTest(unittest.TestCase):
             SELECT p.payment_id, s.shift_id, 'capture-owner'
             FROM payment p CROSS JOIN pos_shift s LIMIT 1
         """)
+        # Alembic runs a downgrade request as one transaction, so a refused run
+        # rolls back the bill-of-material step too and leaves the head in place.
         self.assert_refused(
-            "c7a8e2f4d6b1", "SELECT * FROM pos_payment_context", "f3a7c9e1d5b2"
+            "d5a1e9c3f7b2", "SELECT * FROM pos_payment_context", "f3a7c9e1d5b2"
         )
         self.assertEqual([(0,)], self.query("SELECT count(*) FROM pos_receipt_refund"))
         self.assertTrue(
@@ -209,7 +211,7 @@ class PosDowngradeSafetyTest(unittest.TestCase):
                 str(downgrade_errors[0]),
             )
             self.assertEqual(
-                [("c7a8e2f4d6b1",)],
+                [("d5a1e9c3f7b2",)],
                 self.query("SELECT version_num FROM alembic_version"),
             )
             self.assertEqual(
@@ -235,6 +237,97 @@ class PosDowngradeSafetyTest(unittest.TestCase):
         self.assertEqual(
             before,
             self.query("SELECT payment_id, amount FROM payment ORDER BY payment_id"),
+        )
+
+    def test_bill_of_material_ledger_rows_refuse_downgrade(self) -> None:
+        command.upgrade(self.config, "head")
+        self.execute("""
+            INSERT INTO manufacturing_command_ledger (
+                command_id, organization_id, actor_subject, operation_id,
+                target_id, idempotency_key, request_fingerprint
+            ) VALUES (
+                'bom-ledger-fixture', 'organization-fixture', 'actor-fixture',
+                'createBillOfMaterial', 'product-fixture', 'key-fixture',
+                'fingerprint-fixture'
+            )
+        """)
+        self.assert_refused(
+            "d5a1e9c3f7b2",
+            "SELECT * FROM manufacturing_command_ledger",
+            "c7a8e2f4d6b1",
+        )
+
+    def test_empty_bom_ledger_downgrade_restores_cascade_and_drops_ledger(self) -> None:
+        command.upgrade(self.config, "head")
+        command.downgrade(self.config, "c7a8e2f4d6b1")
+        self.assertEqual(
+            [("c7a8e2f4d6b1",)],
+            self.query("SELECT version_num FROM alembic_version"),
+        )
+        self.assertEqual(
+            [("c",)],
+            self.query(
+                "SELECT confdeltype FROM pg_constraint "
+                "WHERE conname = 'bom_line_bom_id_fkey'"
+            ),
+        )
+        self.assertEqual(
+            [(True,)],
+            self.query(
+                "SELECT to_regclass('public.manufacturing_command_ledger') IS NULL"
+            ),
+        )
+        command.upgrade(self.config, "head")
+        self.assertEqual(
+            [("r",)],
+            self.query(
+                "SELECT confdeltype FROM pg_constraint "
+                "WHERE conname = 'bom_line_bom_id_fkey'"
+            ),
+        )
+
+    def test_duplicate_bom_version_blocks_upgrade_without_partial_objects(self) -> None:
+        command.upgrade(self.config, "c7a8e2f4d6b1")
+        self.execute("""
+            INSERT INTO bill_of_material (bom_id, product_id, bom_version, status)
+            SELECT gen_random_uuid()::text, product_id, bom_version, 'DRAFT'
+            FROM bill_of_material
+            LIMIT 1
+        """)
+        with self.assertRaisesRegex(
+            RuntimeError, "Cannot upgrade bill-of-material persistence"
+        ):
+            command.upgrade(self.config, "head")
+        self.assertEqual(
+            [("c7a8e2f4d6b1",)],
+            self.query("SELECT version_num FROM alembic_version"),
+        )
+        self.assertEqual(
+            [(True,)],
+            self.query(
+                "SELECT to_regclass('public.manufacturing_command_ledger') IS NULL"
+            ),
+        )
+        self.assertEqual(
+            [(True,)],
+            self.query(
+                "SELECT to_regclass('public.uq_bill_of_material_one_active_per_product') IS NULL"
+            ),
+        )
+        self.assertEqual(
+            [(0,)],
+            self.query(
+                "SELECT count(*) FROM information_schema.columns "
+                "WHERE table_name = 'bill_of_material' "
+                "AND column_name IN ('created_by', 'updated_by')"
+            ),
+        )
+        self.assertEqual(
+            [("c",)],
+            self.query(
+                "SELECT confdeltype FROM pg_constraint "
+                "WHERE conname = 'bom_line_bom_id_fkey'"
+            ),
         )
 
 

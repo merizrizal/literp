@@ -1,0 +1,690 @@
+openapi: 3.0.3
+info:
+  title: Literp Manufacturing BOM API
+  description: |
+    Organization-wide bill-of-material definition and lifecycle operations.
+    This contract publishes nine operations, and all nine are implemented after
+    authentication, capability, and principal checks. listBillsOfMaterial and
+    getBillOfMaterial are read operations that return 200 or 404.
+    createBillOfMaterial and updateBillOfMaterial are draft write operations that
+    return 201 or 200. addBillOfMaterialLine, updateBillOfMaterialLine, and
+    removeBillOfMaterialLine are draft line writes that return 201, 200, or 204.
+    activateBillOfMaterial and deprecateBillOfMaterial are repeat-safe lifecycle
+    writes that return 200 and record the optional Idempotency-Key with their event.
+  version: 0.0.1
+
+servers:
+  - url: http://localhost:8010/api/v1
+    description: Local development server
+
+security:
+  - bearerAuth: []
+
+paths:
+  /manufacturing/boms:
+    get:
+      tags: [Manufacturing BOM]
+      summary: List bills of material
+      description: Lists organization-wide BOM definitions with bounded pagination, sort, and optional productId and status filters.
+      operationId: listBillsOfMaterial
+      parameters:
+        - name: page
+          in: query
+          description: Page number starting from zero.
+          schema: { type: integer, default: 0, minimum: 0 }
+        - name: size
+          in: query
+          description: Number of bills of material per page.
+          schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+        - name: productId
+          in: query
+          description: Optional finished-product filter.
+          schema: { type: string, format: uuid }
+        - name: status
+          in: query
+          description: Optional lifecycle status filter.
+          schema: { type: string, enum: [DRAFT, ACTIVE, DEPRECATED] }
+        - name: sort
+          in: query
+          description: Sort field and direction. Supported fields are productId, bomVersion, and status.
+          schema:
+            type: string
+            default: productId,asc
+            pattern: '^(productId|bomVersion|status),(asc|desc)$'
+      responses:
+        '200':
+          description: Bills of material retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillOfMaterialListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    post:
+      tags: [Manufacturing BOM]
+      summary: Create a draft bill of material
+      description: Creates one DRAFT definition for an active STOCK product with a client-selected positive version. Requires Idempotency-Key; a retry with the same key and payload returns the stored 201 response, and the same key with a different payload returns 409. Human principals with manufacturing.bom.write only.
+      operationId: createBillOfMaterial
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBillOfMaterialRequest'
+            example:
+              productId: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+              bomVersion: 1
+      responses:
+        '201':
+          description: Draft bill of material created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillOfMaterialResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /manufacturing/boms/{bomId}:
+    parameters:
+      - $ref: '#/components/parameters/BomId'
+    get:
+      tags: [Manufacturing BOM]
+      summary: Get a bill of material
+      description: Returns the definition header and its lines ordered by sequence and then line identifier. Returns 404 when the bill of material does not exist.
+      operationId: getBillOfMaterial
+      responses:
+        '200':
+          description: Bill of material retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillOfMaterialResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    put:
+      tags: [Manufacturing BOM]
+      summary: Update a draft bill of material identity
+      description: Replaces only the product and version identity of an unreferenced DRAFT definition. Returns 200 with the definition and its lines; an unchanged identity is a no-op that writes nothing. Returns 409 when the definition is not DRAFT or a work order references it, and 404 when the bill of material or the product does not exist.
+      operationId: updateBillOfMaterial
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateBillOfMaterialRequest'
+            example:
+              productId: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+              bomVersion: 2
+      responses:
+        '200':
+          description: Draft bill of material updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillOfMaterialResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /manufacturing/boms/{bomId}/activate:
+    parameters:
+      - $ref: '#/components/parameters/BomId'
+    post:
+      tags: [Manufacturing BOM]
+      summary: Activate a bill of material
+      description: Validates a DRAFT definition under the bill-of-material graph lock and activates it while deprecating the prior active version for the same finished product. The optional Idempotency-Key is recorded with the ACTIVATED event. Repeating activation of an ACTIVE definition returns 200 without writes. Returns 409 for a DEPRECATED definition, a definition with no lines, a finished product or component that is not an active STOCK product, a stale component SKU, a self-reference, a cycle, or a work-order reference. Human principals with manufacturing.bom.write only.
+      operationId: activateBillOfMaterial
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
+      responses:
+        '200':
+          description: Bill of material activated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillOfMaterialResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /manufacturing/boms/{bomId}/deprecate:
+    parameters:
+      - $ref: '#/components/parameters/BomId'
+    post:
+      tags: [Manufacturing BOM]
+      summary: Deprecate a bill of material
+      description: Retires a DRAFT or ACTIVE definition under the bill-of-material graph lock without deleting lines or changing work-order references. The optional Idempotency-Key is recorded with the DEPRECATED event. Repeating deprecation of a DEPRECATED definition returns 200 without writes. Human principals with manufacturing.bom.write only.
+      operationId: deprecateBillOfMaterial
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
+      responses:
+        '200':
+          description: Bill of material deprecated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillOfMaterialResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /manufacturing/boms/{bomId}/lines:
+    parameters:
+      - $ref: '#/components/parameters/BomId'
+    post:
+      tags: [Manufacturing BOM]
+      summary: Add a draft bill of material line
+      description: Adds one component line to an unreferenced DRAFT definition for an active STOCK component. Requires Idempotency-Key; a retry with the same key and payload returns the stored 201 response, and the same key with a different payload returns 409. The server derives componentSku, and clients cannot submit it. Human principals with manufacturing.bom.write only.
+      operationId: addBillOfMaterialLine
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddBillOfMaterialLineRequest'
+            example:
+              componentProductId: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+              quantityPerUnit: 1.5
+              scrapPercentage: 2.5
+              sequence: 1
+      responses:
+        '201':
+          description: Draft bill of material line added.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillOfMaterialLineResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /manufacturing/boms/{bomId}/lines/{bomLineId}:
+    parameters:
+      - $ref: '#/components/parameters/BomId'
+      - $ref: '#/components/parameters/BomLineId'
+    put:
+      tags: [Manufacturing BOM]
+      summary: Update a draft bill of material line
+      description: Replaces quantityPerUnit, scrapPercentage, and sequence on a line of an unreferenced DRAFT definition. The component identity stays immutable, so a body containing componentProductId is rejected. An unchanged line is a no-op that writes nothing. Returns 200 with the line, 409 when the definition is not DRAFT or a work order references it, and 404 when the bill of material or line does not exist. Human principals with manufacturing.bom.write only.
+      operationId: updateBillOfMaterialLine
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateBillOfMaterialLineRequest'
+            example:
+              quantityPerUnit: 2.25
+              scrapPercentage: 0
+              sequence: 2
+      responses:
+        '200':
+          description: Draft bill of material line updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillOfMaterialLineResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    delete:
+      tags: [Manufacturing BOM]
+      summary: Remove a draft bill of material line
+      description: Removes one line from an unreferenced DRAFT definition. Returns 204 when the line is removed; a repeated request for a line that no longer exists on an editable definition also returns 204. Returns 409 when the definition is not DRAFT or a work order references it, and 404 when the bill of material does not exist. Human principals with manufacturing.bom.write only.
+      operationId: removeBillOfMaterialLine
+      responses:
+        '204':
+          description: Draft bill of material line removed.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+components:
+  parameters:
+    BomId:
+      name: bomId
+      in: path
+      required: true
+      description: Bill of material identifier.
+      schema: { type: string, format: uuid }
+    BomLineId:
+      name: bomLineId
+      in: path
+      required: true
+      description: Bill of material line identifier.
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Bounded key used to safely retry create and add-line commands.
+      schema: { type: string, minLength: 1, maxLength: 128 }
+    OptionalIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Optional bounded key recorded with activation and deprecation commands.
+      schema: { type: string, minLength: 1, maxLength: 128 }
+
+  schemas:
+    BillOfMaterialLine:
+      type: object
+      required:
+        - bomLineId
+        - componentProductId
+        - componentSku
+        - quantityPerUnit
+        - scrapPercentage
+        - sequence
+        - createdAt
+        - updatedAt
+      properties:
+        bomLineId:
+          type: string
+          format: uuid
+          description: Unique bill of material line identifier.
+        componentProductId:
+          type: string
+          format: uuid
+          description: Stocked component product referenced by the line.
+        componentSku:
+          type: string
+          readOnly: true
+          description: Component SKU snapshot derived by the server; clients cannot submit it.
+        quantityPerUnit:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 999999999.999
+          multipleOf: 0.001
+          description: Component base-UOM quantity per one base-UOM unit of the finished product.
+        scrapPercentage:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+          description: Expected scrap percentage for the component.
+        sequence:
+          type: integer
+          minimum: 1
+          description: Positive position of the line within its bill of material.
+        createdAt:
+          type: string
+          format: date-time
+          description: Timestamp when the line was created.
+        updatedAt:
+          type: string
+          format: date-time
+          description: Timestamp of the last line update.
+
+    BillOfMaterialSummary:
+      type: object
+      required: [bomId, productId, bomVersion, status, createdAt, updatedAt]
+      properties:
+        bomId:
+          type: string
+          format: uuid
+          description: Unique bill of material identifier.
+        productId:
+          type: string
+          format: uuid
+          description: Finished product represented by the definition.
+        bomVersion:
+          type: integer
+          minimum: 1
+          description: Client-selected positive version, unique per finished product.
+        status:
+          type: string
+          enum: [DRAFT, ACTIVE, DEPRECATED]
+          description: Definition lifecycle state.
+        createdAt:
+          type: string
+          format: date-time
+          description: Timestamp when the definition was created.
+        updatedAt:
+          type: string
+          format: date-time
+          description: Timestamp of the last definition update.
+
+    BillOfMaterial:
+      type: object
+      required: [bomId, productId, bomVersion, status, lines, createdAt, updatedAt]
+      properties:
+        bomId:
+          type: string
+          format: uuid
+          description: Unique bill of material identifier.
+        productId:
+          type: string
+          format: uuid
+          description: Finished product represented by the definition.
+        bomVersion:
+          type: integer
+          minimum: 1
+          description: Client-selected positive version, unique per finished product.
+        status:
+          type: string
+          enum: [DRAFT, ACTIVE, DEPRECATED]
+          description: Definition lifecycle state.
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/BillOfMaterialLine'
+          description: Lines ordered by sequence and then line identifier.
+        createdAt:
+          type: string
+          format: date-time
+          description: Timestamp when the definition was created.
+        updatedAt:
+          type: string
+          format: date-time
+          description: Timestamp of the last definition update.
+
+    CreateBillOfMaterialRequest:
+      type: object
+      additionalProperties: false
+      required: [productId, bomVersion]
+      properties:
+        productId:
+          type: string
+          format: uuid
+          description: Active STOCK finished product.
+        bomVersion:
+          type: integer
+          minimum: 1
+          description: Client-selected positive version, unique per finished product.
+
+    UpdateBillOfMaterialRequest:
+      type: object
+      additionalProperties: false
+      required: [productId, bomVersion]
+      properties:
+        productId:
+          type: string
+          format: uuid
+          description: Active STOCK finished product.
+        bomVersion:
+          type: integer
+          minimum: 1
+          description: Client-selected positive version, unique per finished product.
+
+    AddBillOfMaterialLineRequest:
+      type: object
+      additionalProperties: false
+      required: [componentProductId, quantityPerUnit, scrapPercentage, sequence]
+      properties:
+        componentProductId:
+          type: string
+          format: uuid
+          description: Active STOCK component product.
+        quantityPerUnit:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 999999999.999
+          multipleOf: 0.001
+          description: Component base-UOM quantity per one base-UOM unit of the finished product.
+        scrapPercentage:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+          description: Expected scrap percentage for the component.
+        sequence:
+          type: integer
+          minimum: 1
+          description: Positive position of the line within its bill of material.
+
+    UpdateBillOfMaterialLineRequest:
+      type: object
+      additionalProperties: false
+      required: [quantityPerUnit, scrapPercentage, sequence]
+      properties:
+        quantityPerUnit:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 999999999.999
+          multipleOf: 0.001
+          description: Component base-UOM quantity per one base-UOM unit of the finished product.
+        scrapPercentage:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+          description: Expected scrap percentage for the component.
+        sequence:
+          type: integer
+          minimum: 1
+          description: Positive position of the line within its bill of material.
+
+    BillOfMaterialResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/BillOfMaterial'
+
+    BillOfMaterialListResponse:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/BillOfMaterialSummary'
+        pagination:
+          $ref: '#/components/schemas/PaginationInfo'
+
+    BillOfMaterialLineResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/BillOfMaterialLine'
+
+    PaginationInfo:
+      type: object
+      required: [page, size, totalElements, totalPages]
+      properties:
+        page: { type: integer }
+        size: { type: integer }
+        totalElements: { type: integer }
+        totalPages: { type: integer }
+
+    ErrorResponse:
+      type: object
+      description: Standard handler error response.
+      required: [error, errorCode, status, errorId]
+      properties:
+        error:
+          type: string
+          description: Human-readable error message.
+        errorCode:
+          type: string
+          description: Error code identifier.
+        status:
+          type: integer
+          description: HTTP status code.
+        errorId:
+          type: string
+          format: uuid
+          description: Unique error identifier for log correlation.
+
+  responses:
+    BadRequest:
+      description: Request validation failed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Invalid bill of material request
+            errorCode: VALIDATION_ERROR
+            status: 400
+            errorId: 550e8400-e29b-41d4-a716-446655440000
+
+    Unauthenticated:
+      description: Authentication is required or the bearer credential is invalid.
+      headers:
+        WWW-Authenticate:
+          description: Bearer authentication challenge.
+          schema:
+            type: string
+            example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Authentication required
+            errorCode: UNAUTHENTICATED
+            status: 401
+            errorId: 550e8400-e29b-41d4-a716-446655440000
+
+    Forbidden:
+      description: The authenticated principal lacks the required organization, capability, or principal eligibility.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Forbidden
+            errorCode: FORBIDDEN
+            status: 403
+            errorId: 550e8400-e29b-41d4-a716-446655440000
+
+    NotFound:
+      description: The requested bill of material or line does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Bill of material not found
+            errorCode: RESOURCE_NOT_FOUND
+            status: 404
+            errorId: 550e8400-e29b-41d4-a716-446655440000
+
+    Conflict:
+      description: The requested bill of material operation conflicts with definition lifecycle, uniqueness, or idempotency state.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Bill of material is not in DRAFT state
+            errorCode: CONFLICT
+            status: 409
+            errorId: 550e8400-e29b-41d4-a716-446655440000
+
+    NotImplemented:
+      description: The authenticated contract placeholder is not implemented yet.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Manufacturing BOM operation is not implemented
+            errorCode: NOT_IMPLEMENTED
+            status: 501
+            errorId: 550e8400-e29b-41d4-a716-446655440000
+
+    InternalServerError:
+      description: Internal server error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: OAuth 2.0 access token verified by the authenticated resource-server boundary.

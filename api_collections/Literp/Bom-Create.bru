@@ -1,0 +1,33 @@
+meta {
+  name: Bom-Create
+  type: http
+  seq: 51
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/boms
+  body: json
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: bom-create-sample-0001
+}
+
+body:json {
+  {
+    "productId": "{{productId}}",
+    "bomVersion": 1
+  }
+}
+
+docs {
+  operationId: createBillOfMaterial
+  request: POST /api/v1/manufacturing/boms
+  status: Implemented draft write; returns 201 after authentication and capability checks. Create requires Idempotency-Key.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

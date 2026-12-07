@@ -1,0 +1,21 @@
+meta {
+  name: Bom-Manufacturing-List
+  type: http
+  seq: 49
+}
+
+get {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/boms
+  auth: inherit
+}
+
+docs {
+  operationId: listBillsOfMaterial
+  request: GET /api/v1/manufacturing/boms
+  status: Implemented read-only operation; returns 200 after authentication and capability checks, or 400 for invalid filters.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

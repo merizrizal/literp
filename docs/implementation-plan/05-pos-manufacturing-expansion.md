@@ -176,18 +176,38 @@ Estimate: 3-5 engineer-days
 
 Tasks:
 
-- [ ] Create BOM OpenAPI spec
-- [ ] Add BOM create/update/activate/deprecate endpoints
-- [ ] Add BOM line management endpoints
-- [ ] Add Bruno requests for BOM operations
-- [ ] Add BOM integration tests
-- [ ] Approve a serializable graph-mutation/lock protocol and stable base-UOM interpretation shared with catalog and execution before relying on immutable recipes
+- [x] Create BOM OpenAPI spec
+- [x] Add BOM create/update/activate/deprecate endpoints
+- [x] Add BOM line management endpoints
+- [x] Add Bruno requests for BOM operations (native Bruno smoke pending; `bru` and `LITERP_ACCESS_TOKEN` unavailable locally)
+- [x] Add BOM integration tests
+- [ ] Approve a serializable graph-mutation/lock protocol and stable base-UOM interpretation shared with catalog and execution before relying on immutable recipes (the lock is implemented for the BOM and catalog writers; not yet tested against the Task 05.5 work-order-planning writer)
 
 Done when:
 
-- [ ] Users can define and activate a bill of materials
-- [ ] BOM lines can be managed without direct database edits
-- [ ] BOM lifecycle behavior is tested and documented
+- [x] Users can define and activate a bill of materials
+- [x] BOM lines can be managed without direct database edits
+- [x] BOM lifecycle behavior is tested and documented
+
+**Local acceptance evidence (Chunk 7; documentation and tests only, uncommitted):**
+
+- Candidate: branch `phase-05-task-4` at base HEAD `348cf1252ed23656747e0bf934f10f41aa01e3d0` (Chunk 6). The Chunk 7 delta is uncommitted. The plan and ADS hashes matched the approved pre-edit state; no commit was made.
+- New tests: two. Post-review addition: `ManufacturingBomHttpIntegrationTest.bomReferencedProductMutationReturnsConflictOverHttp`, guarded by the existing `disposableChunk6Database()`, which proves over HTTP (with `master-data.write`) that `PUT /api/v1/products/{id}` changing `productType` and `DELETE /api/v1/products/{id}` on a BOM-referenced product both return 409 with the standard error envelope and leave `product_type` and `active` unchanged. Acceptance test: `ManufacturingBomHttpIntegrationTest.integratedBomLifecycleAcceptance`. It covers draft creation, serial line reordering, activation, supersession of the prior version, immutability of deprecated and active definitions, cycle rejection, and deprecation. It is guarded by `literp_chunk7_<UTC14>` and uses fresh products only.
+- Guard widening (test-only, approved under G7-B `i`): `literp_chunk[3-6]` became `literp_chunk[3-7]` on six guard lines, and `literp_chunk6_` became `literp_chunk[67]_` on two guard lines, across `ManufacturingBomRepositoryTest.kt` and `ManufacturingBomHttpIntegrationTest.kt`. A new strict guard, `disposableChunk7Database()`, was added for the integrated test.
+- Disposable database: `literp_chunk7_20261207025639`, created, migrated (`scripts/verify_migrations.py` exit 0, head `d5a1e9c3f7b2`), used, and dropped after verification. `literp_test` was not written.
+- Test results on that database (`LITERP_PG_DATABASE` and `LITERP_TEST_PG_DATABASE` both set): the original run (`./gradlew test --rerun` and `./gradlew cleanTest build`) succeeded with 211 tests, 0 failures, 0 errors, and 0 skipped. After the independent review (no blocking findings), one HTTP test was added and the suite was rerun on a second disposable database, `literp_chunk7_20261207034415`, created, migrated (`scripts/verify_migrations.py` exit 0, head `d5a1e9c3f7b2`), and dropped; `literp_test` was not written. Post-review rerun (`./gradlew --no-daemon cleanTest test`): 212 tests, 0 failures, 0 errors, 0 skipped; the new test passed and was not skipped. The per-class list below covers only the BOM, contract, and security related classes; it is not a full breakdown of the total, and 11 other classes (90 tests, including `PosOperationsRepositoryTest` 12) are not listed. Listed classes (post-review rerun): `ManufacturingBomRepositoryTest` 68; `ManufacturingBomHttpIntegrationTest` 24 (two new in total); `ManufacturingBomContractTest` 3; `OpenApiOperationIdRegistrationTest` 1; `SecurityPolicyTest` 8; `AuthenticationHttpIntegrationTest` 12; `BrunoCollectionContractTest` 2; `PosOperationsContractTest` 4. The total rose from 210 to 211 by the first new test and to 212 by the post-review test.
+- Skips: 0. Under G7-B `i`, no DB-backed BOM test skips with `SKIP (guard)`.
+- Seed regression: the seed BOM stayed ACTIVE with four lines and sixteen referencing work orders (measured on the chunk 7 database) before and after the acceptance flow. The test asserts unchanged values; it does not hard-code the count.
+- OpenAPI: 52 `operationId` entries across the five bundles, matching the 52 `businessOperationIds` in `SecurityPolicy.kt`. The pair verifier exits 0. A structural JSON check found 9 BOM operations, none documenting `501`, and activate and deprecate document `200` and `400`.
+- Bruno: nine `Bom-*.bru` requests; the activate and deprecate status lines read "Implemented lifecycle write"; no `501` wording. Native Bruno smoke: PENDING (`bru` not installed; `LITERP_ACCESS_TOKEN` unset).
+- CI gap (C-Q), G7-E `record`: the `Test Baseline` job sets both database variables to `literp_test`, so the DB-backed BOM tests skip in CI. No CI change was made. BOM database evidence is local-only. The `./gradlew build` run without database variables was NOT_RUN locally because its defaults point to `literp_test`, which must not be written.
+- Residual risk, G7-F `accept`: `unit_of_measure.base_unit` is written by `UnitOfMeasureRepository.updateUnitOfMeasure` without a reference guard. No BOM or work-order code reads it at HEAD. The user accepted this risk with: "I accept the unit_of_measure.base_unit risk for Task 05.4 acceptance only." It is a precondition for Task 05.5 and 05.6 acceptance.
+- Protocol gap (line 184, left unchecked): the graph lock is not yet tested against the Task 05.5 work-order-planning writer (ADS line 208).
+- Migration downgrade safety: `scripts/test_migration_downgrade_safety.py` NOT_RUN. It creates its own `literp_downgrade_test_*` databases, which the disposable-database rule for this chunk does not allow. CI runs it (line 166).
+- Formatter: none configured (NOT_RUN).
+- Security review: the new test and documentation lines contain no credential literals or token values. Capability checks use the fixture's exact capabilities.
+- Documentation debt not changed: `manufacturing-bom.yaml` `components/responses/NotImplemented` (lines 666–676) has no `$ref` and still says "not implemented yet". `AuthenticationHttpIntegrationTest.everyRegisteredBusinessOperationRejectsAnonymousRequests` does not include BOM routes. Each of the nine BOM operations has its own anonymous `401` assertion in `ManufacturingBomHttpIntegrationTest`.
+- Not claimed: external provider acceptance, deployment acceptance, native Bruno smoke, Task 05.5 or 05.6 behavior, CI execution of the DB-backed BOM tests, or independent review (pending; recommended before any commit or merge).
 
 ### 05.5 Work Order And Production Run API
 

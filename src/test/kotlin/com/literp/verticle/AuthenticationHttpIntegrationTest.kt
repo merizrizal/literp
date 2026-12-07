@@ -1317,6 +1317,19 @@ class AuthenticationHttpIntegrationTest {
         HttpTestSupport.assertErrorEnvelope(requireNotNull(wrongOrganization.json), 403, ErrorCodes.FORBIDDEN)
     }
 
+    @Test
+    fun manufacturingBomUnknownRouteRemainsNotFound() {
+        // Activation and deprecation are implemented (Chunk 6); their authentication, authorization and
+        // principal checks moved to ManufacturingBomHttpIntegrationTest.lifecycleAuthenticationAndAuthorization.
+        val unknown = http.request(
+            "GET",
+            "/api/v1/manufacturing/unknown",
+            headers = securityFixture.authorization()
+        )
+        assertEquals(404, unknown.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(unknown.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+    }
+
     private data class Request(val method: String, val path: String)
 
     private data class PosPlaceholderRequest(

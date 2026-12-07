@@ -79,6 +79,26 @@ lookup operations remain safe authenticated placeholders that return
 
 ---
 
+### 5. Manufacturing BOM API
+**Location:** `manufacturing-bom.yaml` / `manufacturing-bom.json`
+
+Publish the authenticated contract for bill-of-material definition and lifecycle
+operations. All nine operations are implemented: the list and detail reads
+(`200`, `404` for a missing BOM, `400` for invalid input), create and draft
+update (`201` and `200`), the three draft line operations (add `201`, update
+`200`, remove `204`), and the two repeat-safe lifecycle writes (activate and
+deprecate, each `200`). No BOM operation returns `501`.
+
+**Documentation:** See [manufacturing-bom-README.md](manufacturing-bom-README.md) for contract and status details.
+
+**Features:**
+- Organization-wide scope with no location filter
+- Human-only writes; reads require the exact `manufacturing.bom.read` capability
+- Client-supplied positive versions and DRAFT-only header edits (intended)
+- Server-owned component SKU snapshots; no client actor or status fields
+
+---
+
 ## Quick Start
 
 ### View the Specs
@@ -237,13 +257,12 @@ location handlers.
 
 The following APIs are planned for future implementation:
 
-- **Bill of Materials API** - Define product recipes
 - **Work Order API** - Manage manufacturing orders
 - **Production Run API** - Track production batches
 
 ## Security
 
-All 41 business operations require an OAuth 2.0 bearer access token. The
+All 52 business operations require an OAuth 2.0 bearer access token. The
 runtime verifies RS256 signatures against a locally provisioned public JWKS and
 checks the exact issuer, audience, token lifetime, organization, capability,
 and applicable location/resource scope. The OpenAPI bundles declare this with

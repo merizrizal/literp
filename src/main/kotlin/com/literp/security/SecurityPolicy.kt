@@ -293,6 +293,36 @@ private val EXPLICIT_POLICY_RULES: Map<String, PolicyRule> = linkedMapOf(
         resourceScope = ResourceScopeRequirement.POS_RECEIPT_ORDER_LOCATION,
         principalEligibility = PrincipalEligibility.HUMAN
     ),
+    "listBillsOfMaterial" to PolicyRule(capability = "manufacturing.bom.read"),
+    "createBillOfMaterial" to PolicyRule(
+        capability = "manufacturing.bom.write",
+        principalEligibility = PrincipalEligibility.HUMAN
+    ),
+    "getBillOfMaterial" to PolicyRule(capability = "manufacturing.bom.read"),
+    "updateBillOfMaterial" to PolicyRule(
+        capability = "manufacturing.bom.write",
+        principalEligibility = PrincipalEligibility.HUMAN
+    ),
+    "activateBillOfMaterial" to PolicyRule(
+        capability = "manufacturing.bom.write",
+        principalEligibility = PrincipalEligibility.HUMAN
+    ),
+    "deprecateBillOfMaterial" to PolicyRule(
+        capability = "manufacturing.bom.write",
+        principalEligibility = PrincipalEligibility.HUMAN
+    ),
+    "addBillOfMaterialLine" to PolicyRule(
+        capability = "manufacturing.bom.write",
+        principalEligibility = PrincipalEligibility.HUMAN
+    ),
+    "updateBillOfMaterialLine" to PolicyRule(
+        capability = "manufacturing.bom.write",
+        principalEligibility = PrincipalEligibility.HUMAN
+    ),
+    "removeBillOfMaterialLine" to PolicyRule(
+        capability = "manufacturing.bom.write",
+        principalEligibility = PrincipalEligibility.HUMAN
+    ),
     UtilityOperationIds.ROOT to PolicyRule(
         capability = null,
         principalEligibility = PrincipalEligibility.PUBLIC

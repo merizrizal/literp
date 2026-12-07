@@ -1,0 +1,21 @@
+meta {
+  name: Bom-Get
+  type: http
+  seq: 50
+}
+
+get {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/boms/{{bomId}}
+  auth: inherit
+}
+
+docs {
+  operationId: getBillOfMaterial
+  request: GET /api/v1/manufacturing/boms/{bomId}
+  status: Implemented read-only operation; returns 200 or 404 after authentication and capability checks.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

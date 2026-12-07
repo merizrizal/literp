@@ -7,6 +7,7 @@ import com.literp.observability.HttpMetrics
 import com.literp.observability.RequestCorrelation
 import com.literp.service.RepositoryServiceTracing
 import com.literp.repository.LocationRepository
+import com.literp.repository.ManufacturingBomRepository
 import com.literp.repository.OrderProcessRepository
 import com.literp.repository.OrderScopeRepository
 import com.literp.repository.PosOperationsRepository
@@ -28,9 +29,12 @@ import com.literp.service.master.impl.UnitOfMeasureServiceImpl
 import com.literp.service.order.OrderProcessService
 import com.literp.service.order.impl.OrderProcessServiceImpl
 import com.literp.service.pos.PosOperationsService
+import com.literp.service.manufacturing.ManufacturingBomService
+import com.literp.service.manufacturing.impl.ManufacturingBomServiceImpl
 import com.literp.service.pos.impl.PosOperationsServiceImpl
 import com.literp.verticle.handler.AuthenticatedActorAdapter
 import com.literp.verticle.handler.LocationHandler
+import com.literp.verticle.handler.ManufacturingBomHandler
 import com.literp.verticle.handler.OpenApiBearerAuthenticationHandler
 import com.literp.verticle.handler.OrderProcessHandler
 import com.literp.verticle.handler.OrderScopeHandler
@@ -76,6 +80,7 @@ class HttpServerVerticle(
     private lateinit var locationRepository: LocationRepository
     private lateinit var orderProcessRepository: OrderProcessRepository
     private lateinit var posOperationsRepository: PosOperationsRepository
+    private lateinit var manufacturingBomRepository: ManufacturingBomRepository
 
     private lateinit var securityHandler: SecurityHandler
     private lateinit var orderScopeHandler: OrderScopeHandler
@@ -93,13 +98,15 @@ class HttpServerVerticle(
     private fun uomHandler(context: RoutingContext) = UnitOfMeasureHandler(requestProxy(context, UnitOfMeasureService::class.java, UnitOfMeasureService.ADDRESS))
     private fun orderProcessHandler(context: RoutingContext) = OrderProcessHandler(requestProxy(context, OrderProcessService::class.java, OrderProcessService.ADDRESS), actorAdapter)
     private fun posOperationsHandler(context: RoutingContext) = PosOperationsHandler(requestProxy(context, PosOperationsService::class.java, PosOperationsService.ADDRESS))
+    private fun manufacturingBomHandler(context: RoutingContext) = ManufacturingBomHandler(requestProxy(context, ManufacturingBomService::class.java, ManufacturingBomService.ADDRESS))
     private val metrics = HttpMetrics()
 
     private data class ApiRouterBuilders(
         val product: RouterBuilder,
         val location: RouterBuilder,
         val orderProcess: RouterBuilder,
-        val pos: RouterBuilder
+        val pos: RouterBuilder,
+        val manufacturing: RouterBuilder
     )
 
     private companion object {
@@ -125,6 +132,7 @@ class HttpServerVerticle(
         locationRepository = LocationRepository(pool)
         orderProcessRepository = OrderProcessRepository(pool)
         posOperationsRepository = PosOperationsRepository(pool)
+        manufacturingBomRepository = ManufacturingBomRepository(pool)
 
         RepositoryServiceTracing.register(coreVertx, UnitOfMeasureService::class.java, UnitOfMeasureService.ADDRESS, UnitOfMeasureServiceImpl(uomRepository), uomRepository)
         RepositoryServiceTracing.register(coreVertx, ProductService::class.java, ProductService.ADDRESS, ProductServiceImpl(productRepository), productRepository)
@@ -132,6 +140,7 @@ class HttpServerVerticle(
         RepositoryServiceTracing.register(coreVertx, LocationService::class.java, LocationService.ADDRESS, LocationServiceImpl(locationRepository), locationRepository)
         RepositoryServiceTracing.register(coreVertx, OrderProcessService::class.java, OrderProcessService.ADDRESS, OrderProcessServiceImpl(orderProcessRepository), orderProcessRepository)
         RepositoryServiceTracing.register(coreVertx, PosOperationsService::class.java, PosOperationsService.ADDRESS, PosOperationsServiceImpl(posOperationsRepository), posOperationsRepository)
+        RepositoryServiceTracing.register(coreVertx, ManufacturingBomService::class.java, ManufacturingBomService.ADDRESS, ManufacturingBomServiceImpl(manufacturingBomRepository), manufacturingBomRepository)
 
         actorAdapter = AuthenticatedActorAdapter()
         orderScopeHandler = OrderScopeHandler(OrderScopeRepository(pool), actorAdapter)
@@ -168,30 +177,37 @@ class HttpServerVerticle(
             .flatMap { (productContract, locationContract, orderProcessContract) ->
                 OpenAPIContract
                     .rxFrom(vertx, "api_collections/open_api_spec/pos-operations.yaml")
-                    .map { posContract ->
-                        ApiRouterBuilders(
-                            product = configureOpenApiSecurity(RouterBuilder.create(vertx, productContract)),
-                            location = configureOpenApiSecurity(RouterBuilder.create(vertx, locationContract)),
-                            orderProcess = configureOpenApiSecurity(RouterBuilder.create(vertx, orderProcessContract)),
-                            pos = configureOpenApiSecurity(RouterBuilder.create(vertx, posContract))
-                        )
+                    .flatMap { posContract ->
+                        OpenAPIContract
+                            .rxFrom(vertx, "api_collections/open_api_spec/manufacturing-bom.yaml")
+                            .map { manufacturingContract ->
+                                ApiRouterBuilders(
+                                    product = configureOpenApiSecurity(RouterBuilder.create(vertx, productContract)),
+                                    location = configureOpenApiSecurity(RouterBuilder.create(vertx, locationContract)),
+                                    orderProcess = configureOpenApiSecurity(RouterBuilder.create(vertx, orderProcessContract)),
+                                    pos = configureOpenApiSecurity(RouterBuilder.create(vertx, posContract)),
+                                    manufacturing = configureOpenApiSecurity(RouterBuilder.create(vertx, manufacturingContract))
+                                )
+                            }
                     }
             }
             .subscribeWith(object : DisposableSingleObserver<ApiRouterBuilders>() {
                 override fun onSuccess(routers: ApiRouterBuilders) {
                     logger.info("Deployed OpenAPI Contracts")
 
-                    val (productRouterBuilder, locationRouterBuilder, orderProcessRouterBuilder, posRouterBuilder) = routers
+                    val (productRouterBuilder, locationRouterBuilder, orderProcessRouterBuilder, posRouterBuilder, manufacturingRouterBuilder) = routers
 
                     registerProductCatalogHandlers(productRouterBuilder)
                     registerLocationHandlers(locationRouterBuilder)
                     registerOrderProcessHandlers(orderProcessRouterBuilder)
                     registerPosOperationsHandlers(posRouterBuilder)
+                    registerManufacturingBomHandlers(manufacturingRouterBuilder)
 
                     val productRouter = productRouterBuilder.createRouter()
                     val locationRouter = locationRouterBuilder.createRouter()
                     val orderProcessRouter = orderProcessRouterBuilder.createRouter()
                     val posRouter = posRouterBuilder.createRouter()
+                    val manufacturingRouter = manufacturingRouterBuilder.createRouter()
 
                     val router = Router.router(vertx).apply {
                         route().handler(HSTSHandler.create())
@@ -216,6 +232,7 @@ class HttpServerVerticle(
                         route("/api/v1/*").subRouter(locationRouter)
                         route("/api/v1/*").subRouter(orderProcessRouter)
                         route("/api/v1/*").subRouter(posRouter)
+                        route("/api/v1/*").subRouter(manufacturingRouter)
                         route().handler { context -> context.fail(404) }
                     }
 
@@ -411,6 +428,36 @@ class HttpServerVerticle(
             .addHandler(securityHandler.authorizeOperation("createPosReceiptRefund"))
             .addHandler(posScopeHandler::authorize)
             .addHandler { posOperationsHandler(it).createPosReceiptRefund(it) }
+    }
+
+    private fun registerManufacturingBomHandlers(routerBuilder: RouterBuilder) {
+        routerBuilder.getRoute("listBillsOfMaterial")
+            .addHandler(securityHandler.authorizeOperation("listBillsOfMaterial"))
+            .addHandler { manufacturingBomHandler(it).listBillsOfMaterial(it) }
+        routerBuilder.getRoute("createBillOfMaterial")
+            .addHandler(securityHandler.authorizeOperation("createBillOfMaterial"))
+            .addHandler { manufacturingBomHandler(it).createBillOfMaterial(it) }
+        routerBuilder.getRoute("getBillOfMaterial")
+            .addHandler(securityHandler.authorizeOperation("getBillOfMaterial"))
+            .addHandler { manufacturingBomHandler(it).getBillOfMaterial(it) }
+        routerBuilder.getRoute("updateBillOfMaterial")
+            .addHandler(securityHandler.authorizeOperation("updateBillOfMaterial"))
+            .addHandler { manufacturingBomHandler(it).updateBillOfMaterial(it) }
+        routerBuilder.getRoute("activateBillOfMaterial")
+            .addHandler(securityHandler.authorizeOperation("activateBillOfMaterial"))
+            .addHandler { manufacturingBomHandler(it).activateBillOfMaterial(it) }
+        routerBuilder.getRoute("deprecateBillOfMaterial")
+            .addHandler(securityHandler.authorizeOperation("deprecateBillOfMaterial"))
+            .addHandler { manufacturingBomHandler(it).deprecateBillOfMaterial(it) }
+        routerBuilder.getRoute("addBillOfMaterialLine")
+            .addHandler(securityHandler.authorizeOperation("addBillOfMaterialLine"))
+            .addHandler { manufacturingBomHandler(it).addBillOfMaterialLine(it) }
+        routerBuilder.getRoute("updateBillOfMaterialLine")
+            .addHandler(securityHandler.authorizeOperation("updateBillOfMaterialLine"))
+            .addHandler { manufacturingBomHandler(it).updateBillOfMaterialLine(it) }
+        routerBuilder.getRoute("removeBillOfMaterialLine")
+            .addHandler(securityHandler.authorizeOperation("removeBillOfMaterialLine"))
+            .addHandler { manufacturingBomHandler(it).removeBillOfMaterialLine(it) }
     }
 
     private fun getIndex(context: RoutingContext) {

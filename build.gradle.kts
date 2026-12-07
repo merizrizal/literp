@@ -2,7 +2,7 @@ import org.gradle.jvm.tasks.Jar
 
 buildscript {
     System.setProperty("kotlinVersion", "2.4.21")
-    System.setProperty("vertxVersion", "5.2.1")
+    System.setProperty("vertxVersion", "5.2.3")
 }
 
 group = "com.literp"
@@ -17,7 +17,7 @@ plugins {
 
     kotlin("jvm").version(kotlinVersion)
     id("java")
-    id("org.graalvm.buildtools.native").version("0.11.3")
+    id("org.graalvm.buildtools.native").version("0.11.5")
     kotlin("kapt") version kotlinVersion
 }
 

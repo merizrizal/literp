@@ -1,0 +1,21 @@
+meta {
+  name: Bom-Deprecate
+  type: http
+  seq: 54
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/boms/{{bomId}}/deprecate
+  auth: inherit
+}
+
+docs {
+  operationId: deprecateBillOfMaterial
+  request: POST /api/v1/manufacturing/boms/{bomId}/deprecate
+  status: Implemented lifecycle write; returns 200 after authentication and capability checks. Idempotency-Key is optional and is recorded with the lifecycle event.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

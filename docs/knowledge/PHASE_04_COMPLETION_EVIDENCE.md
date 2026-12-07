@@ -1,6 +1,6 @@
 # Phase 04 Completion Evidence
 
-**Review-repair addendum:** The original audited revision and its 31-operation inventory/test counts below are historical. Current local verification covers all 43 operations; repository correlation is now evidenced in the criteria table. See the [current repair ledger](../implementation-plan/REVIEW_REPAIR_STATUS.md) for the uncommitted candidate and full verification results. Phase 04 is not declared complete: external required-check enforcement is still unconfirmed.
+**Review-repair addendum:** The original audited revision and its 31-operation inventory/test counts below are historical. Current local verification covers all 43 operations; repository correlation is now evidenced in the criteria table. See the [current repair ledger](../implementation-plan/REVIEW_REPAIR_STATUS.md) for the committed repair set and full verification results. Phase 04 is not declared complete: external required-check enforcement is still unconfirmed.
 
 > **Record status:** Open evidence inventory; this document does not declare Phase 04 complete.
 >
@@ -133,7 +133,7 @@ These statuses are evidence states, and the corresponding Definition-of-Done che
 
 ## Remaining work
 
-1. **Repository traceability:** Locally implemented and verified in the current uncommitted review-repair candidate; obtain fresh independent review. The original audited revision/inventory above remains historical. See [current repair evidence](../implementation-plan/REVIEW_REPAIR_STATUS.md).
+1. **Repository traceability:** Locally implemented and verified in the committed review-repair commits (`537b0b5`, `e007b30`, merged via `ad17958`); obtain fresh independent review. The original audited revision/inventory above remains historical. See [current repair evidence](../implementation-plan/REVIEW_REPAIR_STATUS.md).
 2. **CI governance status:** Required-check enforcement remains externally blocked; no local repository change can prove merge blocking.
 3. **Optional Bruno linting:** Select a stable repository-native lint command only if manual collection linting is required.
 
