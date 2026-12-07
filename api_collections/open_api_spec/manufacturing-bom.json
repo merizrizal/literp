@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Literp Manufacturing BOM API",
-    "description": "Organization-wide bill-of-material definition and lifecycle operations.\nThis contract publishes nine operations. Seven operations are implemented:\nlistBillsOfMaterial and getBillOfMaterial are read operations that return\n200 or 404 after authentication and capability checks;\ncreateBillOfMaterial and updateBillOfMaterial are draft write operations\nthat return 201 or 200 after authentication, capability, and principal\nchecks; and addBillOfMaterialLine, updateBillOfMaterialLine, and\nremoveBillOfMaterialLine are draft line writes that return 201, 200, or 204\nafter the same checks. The two remaining mutation operations\n(activateBillOfMaterial and deprecateBillOfMaterial) remain authenticated\nplaceholders that return 501 NOT_IMPLEMENTED after authentication and\ncapability checks.\n",
+    "description": "Organization-wide bill-of-material definition and lifecycle operations.\nThis contract publishes nine operations, and all nine are implemented after\nauthentication, capability, and principal checks. listBillsOfMaterial and\ngetBillOfMaterial are read operations that return 200 or 404.\ncreateBillOfMaterial and updateBillOfMaterial are draft write operations that\nreturn 201 or 200. addBillOfMaterialLine, updateBillOfMaterialLine, and\nremoveBillOfMaterialLine are draft line writes that return 201, 200, or 204.\nactivateBillOfMaterial and deprecateBillOfMaterial are repeat-safe lifecycle\nwrites that return 200 and record the optional Idempotency-Key with their event.\n",
     "version": "0.0.1"
   },
   "servers": [
@@ -268,7 +268,7 @@
           "Manufacturing BOM"
         ],
         "summary": "Activate a bill of material",
-        "description": "Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice. Intended to validate a DRAFT definition and activate it while deprecating the prior active version for the same product.",
+        "description": "Validates a DRAFT definition under the bill-of-material graph lock and activates it while deprecating the prior active version for the same finished product. The optional Idempotency-Key is recorded with the ACTIVATED event. Repeating activation of an ACTIVE definition returns 200 without writes. Returns 409 for a DEPRECATED definition, a definition with no lines, a finished product or component that is not an active STOCK product, a stale component SKU, a self-reference, a cycle, or a work-order reference. Human principals with manufacturing.bom.write only.",
         "operationId": "activateBillOfMaterial",
         "parameters": [
           {
@@ -286,6 +286,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
@@ -300,9 +303,6 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
-          },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
           }
         }
       }
@@ -318,7 +318,7 @@
           "Manufacturing BOM"
         ],
         "summary": "Deprecate a bill of material",
-        "description": "Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice. Intended to retire a DRAFT or ACTIVE definition without deleting lines or changing work-order references.",
+        "description": "Retires a DRAFT or ACTIVE definition under the bill-of-material graph lock without deleting lines or changing work-order references. The optional Idempotency-Key is recorded with the DEPRECATED event. Repeating deprecation of a DEPRECATED definition returns 200 without writes. Human principals with manufacturing.bom.write only.",
         "operationId": "deprecateBillOfMaterial",
         "parameters": [
           {
@@ -336,6 +336,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
@@ -350,9 +353,6 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
-          },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
           }
         }
       }

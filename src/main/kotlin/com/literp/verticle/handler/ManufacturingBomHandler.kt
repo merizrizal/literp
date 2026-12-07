@@ -2,6 +2,7 @@ package com.literp.verticle.handler
 
 import com.literp.security.AuthenticatedPrincipal
 import com.literp.service.manufacturing.ManufacturingBomService
+import io.vertx.core.Future
 import io.vertx.core.json.JsonObject
 import io.vertx.openapi.validation.ValidatedRequest
 import io.vertx.rxjava3.ext.web.RoutingContext
@@ -104,11 +105,15 @@ class ManufacturingBomHandler(
     }
 
     fun activateBillOfMaterial(context: RoutingContext) {
-        respondNotImplemented(context)
+        respondLifecycleCommand(context, "Failed to activate bill of material") { bomId, idempotencyKey, subject, organizationId ->
+            manufacturingBomService.activateBillOfMaterial(bomId, idempotencyKey, subject, organizationId)
+        }
     }
 
     fun deprecateBillOfMaterial(context: RoutingContext) {
-        respondNotImplemented(context)
+        respondLifecycleCommand(context, "Failed to deprecate bill of material") { bomId, idempotencyKey, subject, organizationId ->
+            manufacturingBomService.deprecateBillOfMaterial(bomId, idempotencyKey, subject, organizationId)
+        }
     }
 
     fun addBillOfMaterialLine(context: RoutingContext) {
@@ -286,6 +291,28 @@ class ManufacturingBomHandler(
                 conflictMessage = "Bill of material request conflicts with current state"
             )
         }
+    }
+
+    private fun respondLifecycleCommand(
+        context: RoutingContext,
+        failureMessage: String,
+        command: (String, String?, String, String) -> Future<JsonObject>
+    ) {
+        val bomId = context.pathParam("bomId")?.trim()
+        if (bomId.isNullOrEmpty()) {
+            putErrorResponse(context, 400, "bomId is required")
+            return
+        }
+        val idempotencyKey = context.request().getHeader("Idempotency-Key")?.trim()
+        if (idempotencyKey != null && idempotencyKey.isEmpty()) {
+            putErrorResponse(context, 400, "Idempotency-Key must not be blank")
+            return
+        }
+        val principal = authenticatedPrincipal(context) ?: return
+
+        command(bomId, idempotencyKey, principal.subject, principal.organizationId)
+            .onSuccess { result -> putSuccessResponse(context, 200, result) }
+            .onFailure { error -> putBillOfMaterialWriteFailure(context, error, failureMessage) }
     }
 
     private fun respondNotImplemented(context: RoutingContext) {

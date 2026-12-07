@@ -192,7 +192,7 @@ class ManufacturingBomHttpIntegrationTest {
             assertEquals(1L, requireNotNull(activeOnly.json).getJsonObject("pagination").getLong("totalElements"))
         } finally {
             bomIds.forEach { deleteBillOfMaterial(it) }
-            productRepository.deleteProduct(product).blockingGet()
+            deleteFixtureProduct(product)
         }
     }
 
@@ -215,7 +215,7 @@ class ManufacturingBomHttpIntegrationTest {
             assertEquals(409, changed.status)
             HttpTestSupport.assertErrorEnvelope(requireNotNull(changed.json), 409, ErrorCodes.CONFLICT)
         } finally {
-            productRepository.deleteProduct(product).blockingGet()
+            deleteFixtureProduct(product)
         }
     }
 
@@ -281,8 +281,8 @@ class ManufacturingBomHttpIntegrationTest {
             assertEquals(409, service.status)
             HttpTestSupport.assertErrorEnvelope(requireNotNull(service.json), 409, ErrorCodes.CONFLICT)
         } finally {
-            productRepository.deleteProduct(product).blockingGet()
-            productRepository.deleteProduct(serviceProduct).blockingGet()
+            deleteFixtureProduct(product)
+            deleteFixtureProduct(serviceProduct)
         }
     }
 
@@ -321,8 +321,8 @@ class ManufacturingBomHttpIntegrationTest {
 
             assertForbidden(http.request("PUT", "/api/v1/manufacturing/boms/$bomId", bomBody(productB, 4), read))
         } finally {
-            productRepository.deleteProduct(productA).blockingGet()
-            productRepository.deleteProduct(productB).blockingGet()
+            deleteFixtureProduct(productA)
+            deleteFixtureProduct(productB)
         }
     }
 
@@ -349,8 +349,8 @@ class ManufacturingBomHttpIntegrationTest {
             assertEquals(409, changed.status)
             HttpTestSupport.assertErrorEnvelope(requireNotNull(changed.json), 409, ErrorCodes.CONFLICT)
         } finally {
-            productRepository.deleteProduct(product).blockingGet()
-            productRepository.deleteProduct(component).blockingGet()
+            deleteFixtureProduct(product)
+            deleteFixtureProduct(component)
         }
     }
 
@@ -461,9 +461,9 @@ class ManufacturingBomHttpIntegrationTest {
             assertEquals(409, seedConflict.status)
             HttpTestSupport.assertErrorEnvelope(requireNotNull(seedConflict.json), 409, ErrorCodes.CONFLICT)
         } finally {
-            productRepository.deleteProduct(product).blockingGet()
-            productRepository.deleteProduct(component).blockingGet()
-            productRepository.deleteProduct(serviceComponent).blockingGet()
+            deleteFixtureProduct(product)
+            deleteFixtureProduct(component)
+            deleteFixtureProduct(serviceComponent)
         }
     }
 
@@ -502,9 +502,9 @@ class ManufacturingBomHttpIntegrationTest {
 
             assertForbidden(http.request("PUT", path, lineUpdateBody("2.25", "0", 2), read))
         } finally {
-            productRepository.deleteProduct(product).blockingGet()
-            productRepository.deleteProduct(component).blockingGet()
-            productRepository.deleteProduct(otherComponent).blockingGet()
+            deleteFixtureProduct(product)
+            deleteFixtureProduct(component)
+            deleteFixtureProduct(otherComponent)
         }
     }
 
@@ -543,8 +543,8 @@ class ManufacturingBomHttpIntegrationTest {
 
             assertForbidden(http.request("DELETE", path, headers = read))
         } finally {
-            productRepository.deleteProduct(product).blockingGet()
-            productRepository.deleteProduct(component).blockingGet()
+            deleteFixtureProduct(product)
+            deleteFixtureProduct(component)
         }
     }
 
@@ -585,9 +585,298 @@ class ManufacturingBomHttpIntegrationTest {
                 "Every numeric case must persist exactly one line"
             )
         } finally {
-            productRepository.deleteProduct(product).blockingGet()
-            components.forEach { productRepository.deleteProduct(it).blockingGet() }
+            deleteFixtureProduct(product)
+            components.forEach { deleteFixtureProduct(it) }
         }
+    }
+
+    @Test
+    fun activateReturns200AndRepeatsIdempotently() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val product = createProduct("CH6-H1-${suffix()}")
+        val component = createProduct("CH6-H1C-${suffix()}")
+        try {
+            val bomId = createDraftBom(product, write, "h6-1-draft-${suffix()}")
+            http.expect(
+                "POST",
+                "/api/v1/manufacturing/boms/$bomId/lines",
+                201,
+                body = lineBody(component, "1.5", "2.5", 1),
+                headers = write + idempotency("h6-1-line-${suffix()}")
+            )
+            val key = "h6-1-activate-${suffix()}"
+
+            val first = http.expect("POST", "/api/v1/manufacturing/boms/$bomId/activate", 200, headers = write + idempotency(key))
+            val data = requireNotNull(first.json).getJsonObject("data")
+            assertEquals("ACTIVE", data.getString("status"))
+            assertEquals(1, data.getJsonArray("lines").size())
+
+            val replay = http.expect("POST", "/api/v1/manufacturing/boms/$bomId/activate", 200, headers = write + idempotency(key))
+            assertEquals(data, requireNotNull(replay.json).getJsonObject("data"))
+            assertEquals(1L, eventCountOf(bomId, "ACTIVATED"))
+            assertEquals(key, scalarValue("SELECT idempotency_key AS value FROM bill_of_material_event WHERE bom_id = $1 AND event_type = 'ACTIVATED'", bomId))
+        } finally {
+            deleteFixtureProduct(product)
+            deleteFixtureProduct(component)
+        }
+    }
+
+    @Test
+    fun lifecycleAuthenticationAndAuthorization() {
+        val bomId = UUID.randomUUID().toString()
+        val readOnly = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        val posOnly = securityFixture.authorization(
+            capabilities = setOf(
+                "pos.terminal.read",
+                "pos.terminal.write",
+                "pos.shift.open",
+                "pos.shift.read",
+                "pos.shift.close",
+                "pos.receipt.read"
+            )
+        )
+        val serviceWriter = securityFixture.authorization(
+            capabilities = setOf("manufacturing.bom.write"),
+            operator = false,
+            principalKind = "service"
+        )
+        val humanWriter = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        listOf("activate", "deprecate").forEach { action ->
+            val path = "/api/v1/manufacturing/boms/$bomId/$action"
+            val anonymous = http.request("POST", path, headers = emptyMap())
+            assertEquals(401, anonymous.status, "Anonymous $action must be rejected")
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(anonymous.json), 401, ErrorCodes.UNAUTHENTICATED)
+            assertEquals("Bearer", anonymous.header("WWW-Authenticate"))
+
+            assertForbidden(http.request("POST", path, headers = readOnly))
+            assertForbidden(http.request("POST", path, headers = posOnly))
+            assertForbidden(http.request("POST", path, headers = serviceWriter))
+
+            val unknown = http.request("POST", path, headers = humanWriter)
+            assertEquals(404, unknown.status, "Unknown bill of material must not succeed for $action")
+            HttpTestSupport.assertErrorEnvelope(requireNotNull(unknown.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+        }
+
+        val malformed = http.request("POST", "/api/v1/manufacturing/boms/not-a-uuid/activate", headers = humanWriter)
+        assertEquals(400, malformed.status)
+        val blankKey = http.request(
+            "POST",
+            "/api/v1/manufacturing/boms/$bomId/activate",
+            headers = humanWriter + idempotency("   ")
+        )
+        assertEquals(400, blankKey.status)
+    }
+
+    @Test
+    fun activateConflictsAreMapped() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val deprecatedProduct = createProduct("CH6-H3D-${suffix()}")
+        val emptyProduct = createProduct("CH6-H3E-${suffix()}")
+        val referencedProduct = createProduct("CH6-H3R-${suffix()}")
+        val cycleX = createProduct("CH6-H3X-${suffix()}")
+        val cycleY = createProduct("CH6-H3Y-${suffix()}")
+        val fixtureBomIds = mutableListOf<String>()
+        val workOrderIds = mutableListOf<String>()
+        try {
+            val deprecatedBom = createDraftBom(deprecatedProduct, write, "h6-3-d-${suffix()}")
+            http.expect("POST", "/api/v1/manufacturing/boms/$deprecatedBom/deprecate", 200, headers = write + idempotency("h6-3-dep-${suffix()}"))
+            assertActivationConflict(deprecatedBom, write, expectedStatus = "DEPRECATED")
+
+            val emptyBom = createDraftBom(emptyProduct, write, "h6-3-e-${suffix()}")
+            assertActivationConflict(emptyBom, write)
+
+            val referencedBom = createDraftBom(referencedProduct, write, "h6-3-r-${suffix()}")
+            val workOrderId = UUID.randomUUID().toString()
+            workOrderIds += workOrderId
+            insertWorkOrderFixture(workOrderId, "WO-CH6-H3-${suffix()}", referencedProduct, referencedBom)
+            assertActivationConflict(referencedBom, write)
+
+            val cycleBomX = insertBillOfMaterial(cycleX, 1, "ACTIVE")
+            fixtureBomIds += cycleBomX
+            insertBomLineFixture(cycleBomX, cycleY, skuOf(cycleY), "1.0", "0", 1)
+            val cycleBomY = createDraftBom(cycleY, write, "h6-3-y-${suffix()}")
+            http.expect(
+                "POST",
+                "/api/v1/manufacturing/boms/$cycleBomY/lines",
+                201,
+                body = lineBody(cycleX, "1.0", "0", 1),
+                headers = write + idempotency("h6-3-line-${suffix()}")
+            )
+            assertActivationConflict(cycleBomY, write)
+        } finally {
+            workOrderIds.forEach { deleteWorkOrderFixture(it) }
+            fixtureBomIds.forEach { deleteBillOfMaterial(it) }
+            listOf(deprecatedProduct, emptyProduct, referencedProduct, cycleX, cycleY).forEach { deleteFixtureProduct(it) }
+        }
+    }
+
+    @Test
+    fun deprecateReturns200AndIsRepeatable() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val product = createProduct("CH6-H4-${suffix()}")
+        try {
+            val bomId = createDraftBom(product, write, "h6-4-draft-${suffix()}")
+
+            val first = http.expect("POST", "/api/v1/manufacturing/boms/$bomId/deprecate", 200, headers = write + idempotency("h6-4-a-${suffix()}"))
+            assertEquals("DEPRECATED", requireNotNull(first.json).getJsonObject("data").getString("status"))
+            val repeat = http.expect("POST", "/api/v1/manufacturing/boms/$bomId/deprecate", 200, headers = write + idempotency("h6-4-b-${suffix()}"))
+            assertEquals("DEPRECATED", requireNotNull(repeat.json).getJsonObject("data").getString("status"))
+            assertEquals(1L, eventCountOf(bomId, "DEPRECATED"))
+        } finally {
+            deleteFixtureProduct(product)
+        }
+    }
+
+    @Test
+    fun lifecycleResponsesKeepEnvelopeAndRequestId() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val product = createProduct("CH6-H5-${suffix()}")
+        val component = createProduct("CH6-H5C-${suffix()}")
+        try {
+            val bomId = createDraftBom(product, write, "h6-5-draft-${suffix()}")
+            http.expect(
+                "POST",
+                "/api/v1/manufacturing/boms/$bomId/lines",
+                201,
+                body = lineBody(component, "1.0", "0", 1),
+                headers = write + idempotency("h6-5-line-${suffix()}")
+            )
+            val successId = "h6-5-ok-${suffix()}"
+            val activated = http.expect(
+                "POST",
+                "/api/v1/manufacturing/boms/$bomId/activate",
+                200,
+                headers = write + idempotency("h6-5-act-${suffix()}") + mapOf("X-Request-ID" to successId)
+            )
+            assertEquals(successId, activated.header("X-Request-ID"))
+
+            val conflictId = "h6-5-conflict-${suffix()}"
+            val deprecatedProduct = createProduct("CH6-H5D-${suffix()}")
+            try {
+                val deprecatedBom = createDraftBom(deprecatedProduct, write, "h6-5-d-${suffix()}")
+                http.expect("POST", "/api/v1/manufacturing/boms/$deprecatedBom/deprecate", 200, headers = write + idempotency("h6-5-dep-${suffix()}"))
+                val conflict = http.request(
+                    "POST",
+                    "/api/v1/manufacturing/boms/$deprecatedBom/activate",
+                    headers = write + idempotency("h6-5-conflict-key-${suffix()}") + mapOf("X-Request-ID" to conflictId)
+                )
+                assertEquals(409, conflict.status)
+                assertEquals(conflictId, conflict.header("X-Request-ID"))
+                val body = requireNotNull(conflict.json).toString()
+                listOf("SELECT", "INSERT", "UPDATE", "Exception", "at com.", "bill_of_material").forEach {
+                    assertFalse(body.contains(it), "Error body must not expose internals: $it")
+                }
+            } finally {
+                deleteFixtureProduct(deprecatedProduct)
+            }
+        } finally {
+            deleteFixtureProduct(product)
+            deleteFixtureProduct(component)
+        }
+    }
+
+    @Test
+    fun lifecycleWithoutIdempotencyKeyStillSucceeds() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val product = createProduct("CH6-H6-${suffix()}")
+        val component = createProduct("CH6-H6C-${suffix()}")
+        try {
+            val bomId = createDraftBom(product, write, "h6-6-draft-${suffix()}")
+            http.expect(
+                "POST",
+                "/api/v1/manufacturing/boms/$bomId/lines",
+                201,
+                body = lineBody(component, "1.0", "0", 1),
+                headers = write + idempotency("h6-6-line-${suffix()}")
+            )
+
+            // The optional key is null in the repository call; this exercises the service-proxy null path.
+            val activated = http.expect("POST", "/api/v1/manufacturing/boms/$bomId/activate", 200, headers = write)
+            assertEquals("ACTIVE", requireNotNull(activated.json).getJsonObject("data").getString("status"))
+            assertEquals(
+                null,
+                scalarValue("SELECT idempotency_key AS value FROM bill_of_material_event WHERE bom_id = $1 AND event_type = 'ACTIVATED'", bomId)
+            )
+
+            val deprecated = http.expect("POST", "/api/v1/manufacturing/boms/$bomId/deprecate", 200, headers = write)
+            assertEquals("DEPRECATED", requireNotNull(deprecated.json).getJsonObject("data").getString("status"))
+            assertEquals(
+                null,
+                scalarValue("SELECT idempotency_key AS value FROM bill_of_material_event WHERE bom_id = $1 AND event_type = 'DEPRECATED'", bomId)
+            )
+        } finally {
+            deleteFixtureProduct(product)
+            deleteFixtureProduct(component)
+        }
+    }
+
+    private fun assertActivationConflict(bomId: String, write: Map<String, String>, expectedStatus: String = "DRAFT") {
+        val response = http.request(
+            "POST",
+            "/api/v1/manufacturing/boms/$bomId/activate",
+            headers = write + idempotency("conflict-${suffix()}")
+        )
+        assertEquals(409, response.status, "Activation of $bomId must conflict")
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 409, ErrorCodes.CONFLICT)
+        assertEquals(expectedStatus, statusOfBom(bomId), "A conflicting activation must leave the bill of material unchanged")
+    }
+
+    // RxJava blockingGet wraps the checked Exception from ProductRepository in a RuntimeException, so match the cause chain.
+    private fun isReferencedRefusal(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.any { it.message == PRODUCT_REFERENCED_MESSAGE }
+
+    private fun deleteFixtureProduct(productId: String) {
+        try {
+            productRepository.deleteProduct(productId).blockingGet()
+        } catch (error: Exception) {
+            // G6-C (block): referenced fixtures stay active as disposable-database residue.
+            if (!isReferencedRefusal(error)) {
+                throw error
+            }
+        }
+    }
+
+    private fun scalarValue(sql: String, vararg params: Any): Any? =
+        pool.preparedQuery(sql).rxExecute(Tuple.from(params.toList())).blockingGet().first().getValue("value")
+
+    private fun eventCountOf(bomId: String, eventType: String): Long =
+        (scalarValue("SELECT COUNT(*) AS value FROM bill_of_material_event WHERE bom_id = $1 AND event_type = $2", bomId, eventType) as Number)
+            .toLong()
+
+    private fun statusOfBom(bomId: String): String =
+        scalarValue("SELECT status::text AS value FROM bill_of_material WHERE bom_id = $1", bomId) as String
+
+    private fun skuOf(productId: String): String =
+        scalarValue("SELECT sku AS value FROM product WHERE product_id = $1", productId) as String
+
+    private fun firstLocationId(): String =
+        scalarValue("SELECT location_id AS value FROM location ORDER BY location_id LIMIT 1") as String
+
+    private fun insertWorkOrderFixture(workOrderId: String, workOrderNumber: String, productId: String, bomId: String) {
+        pool.preparedQuery(
+            "INSERT INTO work_order (work_order_id, work_order_number, product_id, bom_id, location_id, planned_quantity, status, " +
+                "planned_start, planned_end) VALUES ($1, $2, $3, $4, $5, $6::numeric, 'PLANNED'::work_order_status, NOW(), NOW() + INTERVAL '1 day')"
+        ).rxExecute(
+            Tuple.from(listOf(workOrderId, workOrderNumber, productId, bomId, firstLocationId(), BigDecimal("1.000")))
+        ).blockingGet()
+    }
+
+    private fun deleteWorkOrderFixture(workOrderId: String) {
+        pool.preparedQuery("DELETE FROM work_order WHERE work_order_id = $1").rxExecute(Tuple.of(workOrderId)).blockingGet()
+    }
+
+    private fun insertBomLineFixture(bomId: String, componentProductId: String, sku: String, quantity: String, scrap: String, sequence: Int) {
+        pool.preparedQuery(
+            "INSERT INTO bom_line (bom_line_id, bom_id, component_product_id, component_sku, quantity_per_unit, scrap_percentage, sequence) " +
+                "VALUES ($1, $2, $3, $4, $5::numeric, $6::numeric, $7)"
+        ).rxExecute(
+            Tuple.from(listOf(UUID.randomUUID().toString(), bomId, componentProductId, sku, BigDecimal(quantity), BigDecimal(scrap), sequence))
+        ).blockingGet()
     }
 
     private fun createDraftBom(productId: String, write: Map<String, String>, key: String): String =
@@ -643,6 +932,7 @@ class ManufacturingBomHttpIntegrationTest {
     }
 
     private fun deleteBillOfMaterial(bomId: String) {
+        pool.preparedQuery("DELETE FROM bom_line WHERE bom_id = $1").rxExecute(Tuple.of(bomId)).blockingGet()
         pool.preparedQuery("DELETE FROM bill_of_material WHERE bom_id = $1").rxExecute(Tuple.of(bomId)).blockingGet()
     }
 
@@ -651,7 +941,7 @@ class ManufacturingBomHttpIntegrationTest {
     private companion object {
         const val SEED_BOM_ID = "937bc40a-8a8b-48fd-ac1a-27f5afedfb6d"
         const val SEED_PRODUCT_ID = "ec848de5-e34f-4819-a345-0541f47a1230"
-        val DISPOSABLE_DATABASE_NAME = Regex("""literp_chunk3_\d{14}""")
+        val DISPOSABLE_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
         const val FIXTURE_SKIP_REASON =
             "Fixture-writing HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk3_<UTC14> (G2=i); skipped so literp_test is not written"
 
@@ -661,7 +951,7 @@ class ManufacturingBomHttpIntegrationTest {
             return application != null && application == tests && DISPOSABLE_DATABASE_NAME.matches(application)
         }
 
-        val DISPOSABLE_CHUNK4_DATABASE_NAME = Regex("""literp_chunk4_\d{14}""")
+        val DISPOSABLE_CHUNK4_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
         const val CHUNK4_FIXTURE_SKIP_REASON =
             "Chunk 4 write-path HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk4_<UTC14> (G4-B=i); skipped so literp_test is not written"
 
@@ -672,7 +962,7 @@ class ManufacturingBomHttpIntegrationTest {
         }
 
         const val SEED_BOM_LINE_ID = "38bc8d44-b8f6-4ca9-8d00-b25ea75ef535"
-        val DISPOSABLE_CHUNK5_DATABASE_NAME = Regex("""literp_chunk5_\d{14}""")
+        val DISPOSABLE_CHUNK5_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
         const val CHUNK5_FIXTURE_SKIP_REASON =
             "Chunk 5 write-path HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk5_<UTC14> (G5-B=i); skipped so literp_test is not written"
 
@@ -680,6 +970,17 @@ class ManufacturingBomHttpIntegrationTest {
             val application = System.getenv("LITERP_PG_DATABASE")
             val tests = System.getenv("LITERP_TEST_PG_DATABASE")
             return application != null && application == tests && DISPOSABLE_CHUNK5_DATABASE_NAME.matches(application)
+        }
+
+        val DISPOSABLE_CHUNK6_DATABASE_NAME = Regex("""literp_chunk6_\d{14}""")
+        const val CHUNK6_FIXTURE_SKIP_REASON =
+            "Chunk 6 lifecycle HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk6_<UTC14> (G6-B=i); skipped so literp_test is not written"
+        const val PRODUCT_REFERENCED_MESSAGE = "Product is referenced by a bill of material or work order"
+
+        fun disposableChunk6Database(): Boolean {
+            val application = System.getenv("LITERP_PG_DATABASE")
+            val tests = System.getenv("LITERP_TEST_PG_DATABASE")
+            return application != null && application == tests && DISPOSABLE_CHUNK6_DATABASE_NAME.matches(application)
         }
 
         val NUMERIC_CASES = listOf(

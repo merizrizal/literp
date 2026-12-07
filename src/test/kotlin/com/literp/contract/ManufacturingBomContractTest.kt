@@ -103,6 +103,7 @@ class ManufacturingBomContractTest {
                     "${request.operationId} must document 501 NOT_IMPLEMENTED"
                 )
             }
+            assertFalse(responses.containsKey("501"), "${request.operationId} must not document 501 NOT_IMPLEMENTED")
             REQUIRED_ERROR_RESPONSES[request.operationId]?.forEach { code ->
                 assertTrue(responses.containsKey(code), "${request.operationId} must document $code")
             }
@@ -128,7 +129,9 @@ class ManufacturingBomContractTest {
             "updateBillOfMaterial" to "Implemented draft write",
             "addBillOfMaterialLine" to "Implemented draft write",
             "updateBillOfMaterialLine" to "Implemented draft write",
-            "removeBillOfMaterialLine" to "Implemented draft write"
+            "removeBillOfMaterialLine" to "Implemented draft write",
+            "activateBillOfMaterial" to "Implemented lifecycle write",
+            "deprecateBillOfMaterial" to "Implemented lifecycle write"
         )
         val IMPLEMENTED_SUCCESS_CODES = mapOf(
             "listBillsOfMaterial" to "200",
@@ -137,7 +140,9 @@ class ManufacturingBomContractTest {
             "updateBillOfMaterial" to "200",
             "addBillOfMaterialLine" to "201",
             "updateBillOfMaterialLine" to "200",
-            "removeBillOfMaterialLine" to "204"
+            "removeBillOfMaterialLine" to "204",
+            "activateBillOfMaterial" to "200",
+            "deprecateBillOfMaterial" to "200"
         )
         val REQUIRED_ERROR_RESPONSES = mapOf(
             "getBillOfMaterial" to listOf("400", "404"),
@@ -145,7 +150,9 @@ class ManufacturingBomContractTest {
             "updateBillOfMaterial" to listOf("400", "404", "409"),
             "addBillOfMaterialLine" to listOf("400", "404", "409"),
             "updateBillOfMaterialLine" to listOf("400", "404", "409"),
-            "removeBillOfMaterialLine" to listOf("400", "404", "409")
+            "removeBillOfMaterialLine" to listOf("400", "404", "409"),
+            "activateBillOfMaterial" to listOf("400", "404", "409"),
+            "deprecateBillOfMaterial" to listOf("400", "404", "409")
         )
 
         val BRUNO_REQUESTS = listOf(

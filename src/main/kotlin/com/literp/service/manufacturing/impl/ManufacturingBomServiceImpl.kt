@@ -102,6 +102,24 @@ class ManufacturingBomServiceImpl(
         .mapBomWriteFailures()
         .toVertxVoidFuture()
 
+    override fun activateBillOfMaterial(
+        bomId: String,
+        idempotencyKey: String?,
+        actorSubject: String,
+        organizationId: String
+    ): Future<JsonObject> = repository.activateBillOfMaterial(bomId, idempotencyKey, actorSubject, organizationId)
+        .mapBomWriteFailures()
+        .toVertxFuture()
+
+    override fun deprecateBillOfMaterial(
+        bomId: String,
+        idempotencyKey: String?,
+        actorSubject: String,
+        organizationId: String
+    ): Future<JsonObject> = repository.deprecateBillOfMaterial(bomId, idempotencyKey, actorSubject, organizationId)
+        .mapBomWriteFailures()
+        .toVertxFuture()
+
     private fun Single<JsonObject>.mapBomFailures(): Single<JsonObject> =
         onErrorResumeNext { error -> Single.error<JsonObject>(error.toBomServiceFailure()) }
 

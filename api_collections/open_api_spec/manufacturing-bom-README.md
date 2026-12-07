@@ -26,12 +26,14 @@ product rules. `addBillOfMaterialLine`, `updateBillOfMaterialLine`, and
 `removeBillOfMaterialLine` are **implemented draft line writes**: add returns
 `201` (or the stored response for a same-key, same-payload retry), update
 returns `200`, and remove returns `204`, after the same checks and the draft
-and no-work-order rules. The two remaining mutation operations
-(`activateBillOfMaterial` and `deprecateBillOfMaterial`) are **authenticated
-placeholders**. Each returns `501 NOT_IMPLEMENTED` only after bearer
-authentication and its capability and principal checks pass. No activation or
-deprecation behavior and no success data is claimed for those two operations.
-Later slices implement them behind the same routes.
+and no-work-order rules. `activateBillOfMaterial` and `deprecateBillOfMaterial` are **implemented
+lifecycle writes**: each returns `200` after bearer authentication and the
+human-principal and exact `manufacturing.bom.write` checks. Activation takes the
+bill-of-material graph lock, requires a DRAFT definition with lines that no work
+order references, and deprecates the prior ACTIVE version of the same finished
+product in the same transaction. Repeating either command on its target state
+returns `200` without writes. The optional `Idempotency-Key` is recorded with the
+lifecycle event and creates no command-ledger row.
 
 ## Operations
 
@@ -72,15 +74,14 @@ enforced by a handler:
 ## Response and error contract
 
 Successful resource responses use `{ "data": ... }`; list responses use
-`{ "data": [...], "pagination": ... }`. Each of the two remaining mutation
-operations (`activateBillOfMaterial` and `deprecateBillOfMaterial`) documents
-`501 NOT_IMPLEMENTED` in the standard error envelope, for example:
+`{ "data": [...], "pagination": ... }`. Errors use the standard envelope. For example, activating a deprecated bill of
+material returns `409 CONFLICT`:
 
 ```json
 {
-  "error": "Manufacturing BOM operation is not implemented",
-  "errorCode": "NOT_IMPLEMENTED",
-  "status": 501,
+  "error": "Bill of material is deprecated and cannot be activated",
+  "errorCode": "CONFLICT",
+  "status": 409,
   "errorId": "550e8400-e29b-41d4-a716-446655440000"
 }
 ```

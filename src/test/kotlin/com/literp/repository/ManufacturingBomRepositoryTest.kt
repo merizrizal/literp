@@ -936,7 +936,9 @@ class ManufacturingBomRepositoryTest {
         try {
             val bomId = createDraft(product, 1, actor, org, "u5-draft-$suffix").getString("bomId")
             val bomLineId = addLine(bomId, component, "1.5", "2.5", 1, "u5-line-$suffix", actor, org).getString("bomLineId")
-            deleteProduct(component)
+            // G6-C (block) refuses catalog deactivation of a referenced component, so this out-of-band
+            // state is set directly; the readiness recheck under test is the backstop for exactly this case.
+            pool.preparedQuery("UPDATE product SET active = false WHERE product_id = $1").rxExecute(Tuple.of(component)).blockingGet()
 
             val error = assertFailsWith<ManufacturingBomConflict> {
                 repository.updateBillOfMaterialLine(bomId, bomLineId, "3.0", "0", 2, actor, org).blockingGet()
@@ -1149,6 +1151,756 @@ class ManufacturingBomRepositoryTest {
         assertEquals(QUANTITY_VALIDATION_MESSAGE, updateError.message)
     }
 
+    @Test
+    fun activateDraftWithLinesSetsActiveAndWritesEvent() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A1-$suffix")
+        val component = createProduct("CH6-A1C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        val activator = "repo-activator-$suffix"
+        val key = "a1-activate-$suffix"
+        try {
+            val bomId = createDraftWithLine(product, component, 1, actor, org, "a1-$suffix")
+
+            val activated = activate(bomId, key, activator, org)
+
+            assertEquals("ACTIVE", activated.getString("status"))
+            assertEquals(1, activated.getJsonArray("lines").size())
+            assertEquals("ACTIVE", statusOf(bomId))
+            assertEquals(activator, scalar("SELECT updated_by AS value FROM bill_of_material WHERE bom_id = $1", bomId))
+            assertEquals(1L, eventCount(bomId, "ACTIVATED"))
+            assertEquals(
+                key,
+                scalar("SELECT idempotency_key AS value FROM bill_of_material_event WHERE bom_id = $1 AND event_type = 'ACTIVATED'", bomId)
+            )
+            assertEquals(skuOf(component), scalar("SELECT component_sku AS value FROM bom_line WHERE bom_id = $1", bomId))
+        } finally {
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun activateSupersedesPriorActiveAtomically() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A2-$suffix")
+        val component = createProduct("CH6-A2C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val first = createDraftWithLine(product, component, 1, actor, org, "a2-first-$suffix")
+            activate(first, "a2-first-act-$suffix", actor, org)
+            val second = createDraftWithLine(product, component, 2, actor, org, "a2-second-$suffix")
+
+            activate(second, "a2-second-act-$suffix", actor, org)
+
+            assertEquals("DEPRECATED", statusOf(first))
+            assertEquals("ACTIVE", statusOf(second))
+            assertEquals(1L, eventCount(first, "SUPERSEDED"))
+            assertEquals(1L, eventCount(second, "ACTIVATED"))
+            assertEquals(
+                1L,
+                scalarLong("SELECT COUNT(*) AS value FROM bill_of_material WHERE product_id = $1 AND status = 'ACTIVE'::bom_status", product)
+            )
+        } finally {
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun activateActiveTargetIsRepeatSafe() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A3-$suffix")
+        val component = createProduct("CH6-A3C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val bomId = createDraftWithLine(product, component, 1, actor, org, "a3-$suffix")
+            activate(bomId, "a3-first-$suffix", actor, org)
+            val updatedAt = scalar("SELECT updated_at AS value FROM bill_of_material WHERE bom_id = $1", bomId)
+            val eventsBefore = eventCountForBom(bomId)
+
+            val repeat = activate(bomId, "a3-repeat-$suffix", "repo-other-$suffix", org)
+
+            assertEquals("ACTIVE", repeat.getString("status"))
+            assertEquals(eventsBefore, eventCountForBom(bomId))
+            assertEquals(1L, eventCount(bomId, "ACTIVATED"))
+            assertEquals(updatedAt, scalar("SELECT updated_at AS value FROM bill_of_material WHERE bom_id = $1", bomId))
+        } finally {
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun activateDeprecatedTargetConflicts() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A4-$suffix")
+        val component = createProduct("CH6-A4C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val bomId = createDraftWithLine(product, component, 1, actor, org, "a4-$suffix")
+            deprecate(bomId, "a4-deprecate-$suffix", actor, org)
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(bomId, "a4-activate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(DEPRECATED_ACTIVATION_MESSAGE, error.message)
+            assertEquals("DEPRECATED", statusOf(bomId))
+            assertEquals(0L, eventCount(bomId, "ACTIVATED"))
+        } finally {
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun activateRejectsDraftWithoutLines() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A5-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val bomId = createDraft(product, 1, actor, org, "a5-draft-$suffix").getString("bomId")
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(bomId, "a5-activate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(NO_LINES_MESSAGE, error.message)
+            assertEquals("DRAFT", statusOf(bomId))
+            assertEquals(0L, eventCount(bomId, "ACTIVATED"))
+        } finally {
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun activateRechecksComponentActiveStock() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A6-$suffix")
+        val component = createProduct("CH6-A6C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val bomId = createDraftWithLine(product, component, 1, actor, org, "a6-$suffix")
+            // G6-C (block) refuses catalog deactivation of a referenced component; the out-of-band state is set directly.
+            pool.preparedQuery("UPDATE product SET active = false WHERE product_id = $1").rxExecute(Tuple.of(component)).blockingGet()
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(bomId, "a6-activate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(NOT_STOCK_COMPONENT_MESSAGE, error.message)
+            assertEquals("DRAFT", statusOf(bomId))
+        } finally {
+            // The component is already inactive here (set above), so it is not deleted again; it stays as residue.
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun activateRejectsStaleComponentSku() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A7-$suffix")
+        val component = createProduct("CH6-A7C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val bomId = createDraftWithLine(product, component, 1, actor, org, "a7-$suffix")
+            pool.preparedQuery("UPDATE bom_line SET component_sku = $1 WHERE bom_id = $2")
+                .rxExecute(Tuple.of("STALE-$suffix", bomId))
+                .blockingGet()
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(bomId, "a7-activate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(STALE_SKU_MESSAGE, error.message)
+            assertEquals("DRAFT", statusOf(bomId))
+        } finally {
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun activateRejectsDirectSelfReference() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A8-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val bomId = createDraft(product, 1, actor, org, "a8-draft-$suffix").getString("bomId")
+            insertBomLine(bomId, product, skuOf(product), "1.0", "0", 1)
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(bomId, "a8-activate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(SELF_REFERENCE_MESSAGE, error.message)
+            assertEquals("DRAFT", statusOf(bomId))
+        } finally {
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun activateRejectsDirectCycle() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val productX = createProduct("CH6-A9X-$suffix")
+        val productY = createProduct("CH6-A9Y-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val activeX = insertBillOfMaterial(productX, 1, "ACTIVE")
+            insertBomLine(activeX, productY, skuOf(productY), "1.0", "0", 1)
+            val draftY = createDraft(productY, 1, actor, org, "a9-draft-$suffix").getString("bomId")
+            addLine(draftY, productX, "1.0", "0", 1, "a9-line-$suffix", actor, org)
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(draftY, "a9-activate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(CYCLE_MESSAGE, error.message)
+            assertEquals("DRAFT", statusOf(draftY))
+            assertEquals(0L, eventCount(draftY, "ACTIVATED"))
+        } finally {
+            activeBomIdOf(productX)?.let { deleteBillOfMaterial(it) }
+            deleteProduct(productX)
+            deleteProduct(productY)
+        }
+    }
+
+    @Test
+    fun activateRejectsIndirectCycle() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val productX = createProduct("CH6-A10X-$suffix")
+        val productY = createProduct("CH6-A10Y-$suffix")
+        val productZ = createProduct("CH6-A10Z-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val activeX = insertBillOfMaterial(productX, 1, "ACTIVE")
+            insertBomLine(activeX, productY, skuOf(productY), "1.0", "0", 1)
+            val activeY = insertBillOfMaterial(productY, 1, "ACTIVE")
+            insertBomLine(activeY, productZ, skuOf(productZ), "1.0", "0", 1)
+            val draftZ = createDraft(productZ, 1, actor, org, "a10-draft-$suffix").getString("bomId")
+            addLine(draftZ, productX, "1.0", "0", 1, "a10-line-$suffix", actor, org)
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(draftZ, "a10-activate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(CYCLE_MESSAGE, error.message)
+            assertEquals("DRAFT", statusOf(draftZ))
+        } finally {
+            activeBomIdOf(productX)?.let { deleteBillOfMaterial(it) }
+            activeBomIdOf(productY)?.let { deleteBillOfMaterial(it) }
+            deleteProduct(productX)
+            deleteProduct(productY)
+            deleteProduct(productZ)
+        }
+    }
+
+    @Test
+    fun concurrentActivationsOfCrossProductCycleAdmitOne() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val productX = createProduct("CH6-A11X-$suffix")
+        val productY = createProduct("CH6-A11Y-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val draftX = createDraft(productX, 1, actor, org, "a11-draft-x-$suffix").getString("bomId")
+            addLine(draftX, productY, "1.0", "0", 1, "a11-line-x-$suffix", actor, org)
+            val draftY = createDraft(productY, 1, actor, org, "a11-draft-y-$suffix").getString("bomId")
+            addLine(draftY, productX, "1.0", "0", 1, "a11-line-y-$suffix", actor, org)
+
+            val first = CompletableFuture.supplyAsync {
+                runCatching { repository.activateBillOfMaterial(draftX, "a11-act-x-$suffix", actor, org).blockingGet() }
+            }
+            val second = CompletableFuture.supplyAsync {
+                runCatching { repository.activateBillOfMaterial(draftY, "a11-act-y-$suffix", actor, org).blockingGet() }
+            }
+            val outcomes = listOf(first.get(30, TimeUnit.SECONDS), second.get(30, TimeUnit.SECONDS))
+
+            assertEquals(1, outcomes.count { it.isSuccess }, "Exactly one cross-product activation may commit")
+            val failure = outcomes.single { it.isFailure }.exceptionOrNull()
+            val conflict = assertIs<ManufacturingBomConflict>(failure)
+            assertEquals(CYCLE_MESSAGE, conflict.message)
+            assertEquals(
+                1L,
+                scalarLong(
+                    "SELECT COUNT(*) AS value FROM bill_of_material bom JOIN bom_line line ON line.bom_id = bom.bom_id " +
+                        "WHERE bom.status = 'ACTIVE'::bom_status AND bom.product_id IN ($1, $2) AND line.component_product_id IN ($1, $2)",
+                    productX,
+                    productY
+                ),
+                "Committed graph must hold at most one of the two cross-product edges"
+            )
+        } finally {
+            deleteProduct(productX)
+            deleteProduct(productY)
+        }
+    }
+
+    @Test
+    fun concurrentActivationsOfTwoVersionsOfOneProductAdmitBoth() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A12-$suffix")
+        val component = createProduct("CH6-A12C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val first = createDraftWithLine(product, component, 1, actor, org, "a12-v1-$suffix")
+            val second = createDraftWithLine(product, component, 2, actor, org, "a12-v2-$suffix")
+
+            val firstActivation = CompletableFuture.supplyAsync {
+                runCatching { repository.activateBillOfMaterial(first, "a12-act-1-$suffix", actor, org).blockingGet() }
+            }
+            val secondActivation = CompletableFuture.supplyAsync {
+                runCatching { repository.activateBillOfMaterial(second, "a12-act-2-$suffix", actor, org).blockingGet() }
+            }
+            assertTrue(firstActivation.get(30, TimeUnit.SECONDS).isSuccess, "First version activation must succeed")
+            assertTrue(secondActivation.get(30, TimeUnit.SECONDS).isSuccess, "Second version activation must succeed")
+
+            assertEquals(
+                1L,
+                scalarLong("SELECT COUNT(*) AS value FROM bill_of_material WHERE product_id = $1 AND status = 'ACTIVE'::bom_status", product)
+            )
+            assertEquals(
+                1L,
+                scalarLong("SELECT COUNT(*) AS value FROM bill_of_material WHERE product_id = $1 AND status = 'DEPRECATED'::bom_status", product)
+            )
+            assertEquals(2L, eventCount(first, "ACTIVATED") + eventCount(second, "ACTIVATED"))
+            assertEquals(1L, eventCount(first, "SUPERSEDED") + eventCount(second, "SUPERSEDED"))
+        } finally {
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun deprecateActiveKeepsLinesAndWorkOrderReferences() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A13-$suffix")
+        val component = createProduct("CH6-A13C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        val workOrderId = UUID.randomUUID().toString()
+        try {
+            val bomId = createDraftWithLine(product, component, 1, actor, org, "a13-$suffix")
+            activate(bomId, "a13-act-$suffix", actor, org)
+            insertWorkOrder(workOrderId, "WO-CH6-A13-$suffix", product, bomId, firstLocationId())
+            val lines = lineCount(bomId)
+
+            val deprecated = deprecate(bomId, "a13-dep-$suffix", actor, org)
+
+            assertEquals("DEPRECATED", deprecated.getString("status"))
+            assertEquals(lines, lineCount(bomId))
+            assertEquals(bomId, scalar("SELECT bom_id AS value FROM work_order WHERE work_order_id = $1", workOrderId))
+            assertEquals(1L, eventCount(bomId, "DEPRECATED"))
+        } finally {
+            deleteWorkOrder(workOrderId)
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun deprecateDraftIsRepeatSafeAndTerminal() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A14-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val bomId = createDraft(product, 1, actor, org, "a14-draft-$suffix").getString("bomId")
+
+            assertEquals("DEPRECATED", deprecate(bomId, "a14-first-$suffix", actor, org).getString("status"))
+            assertEquals("DEPRECATED", deprecate(bomId, "a14-second-$suffix", actor, org).getString("status"))
+
+            assertEquals(1L, eventCount(bomId, "DEPRECATED"))
+            assertEquals(
+                "DRAFT",
+                scalar("SELECT from_status::text AS value FROM bill_of_material_event WHERE bom_id = $1 AND event_type = 'DEPRECATED'", bomId)
+            )
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(bomId, "a14-activate-$suffix", actor, org).blockingGet()
+            }
+            assertEquals(DEPRECATED_ACTIVATION_MESSAGE, error.message)
+        } finally {
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun activateReferencedDraftFailsClosed() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A15-$suffix")
+        val component = createProduct("CH6-A15C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        val workOrderId = UUID.randomUUID().toString()
+        try {
+            val bomId = createDraftWithLine(product, component, 1, actor, org, "a15-$suffix")
+            insertWorkOrder(workOrderId, "WO-CH6-A15-$suffix", product, bomId, firstLocationId())
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(bomId, "a15-activate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(REFERENCED_BY_WORK_ORDER_MESSAGE, error.message)
+            assertEquals("DRAFT", statusOf(bomId))
+            assertEquals(0L, eventCount(bomId, "ACTIVATED"))
+        } finally {
+            deleteWorkOrder(workOrderId)
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun deprecatedBomCannotBeReactivated() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-A16-$suffix")
+        val component = createProduct("CH6-A16C-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        try {
+            val bomId = createDraftWithLine(product, component, 1, actor, org, "a16-$suffix")
+            activate(bomId, "a16-act-$suffix", actor, org)
+            deprecate(bomId, "a16-dep-$suffix", actor, org)
+
+            val error = assertFailsWith<ManufacturingBomConflict> {
+                repository.activateBillOfMaterial(bomId, "a16-reactivate-$suffix", actor, org).blockingGet()
+            }
+
+            assertEquals(DEPRECATED_ACTIVATION_MESSAGE, error.message)
+            assertEquals("DEPRECATED", statusOf(bomId))
+            assertEquals(1L, eventCount(bomId, "ACTIVATED"))
+        } finally {
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun lifecycleActivationWaitsForGraphLock() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-G3A-$suffix")
+        val component = createProduct("CH6-G3AC-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        val bomId = createDraftWithLine(product, component, 1, actor, org, "g3a-$suffix")
+        val holder = pool.rxGetConnection().blockingGet()
+        val transaction = holder.rxBegin().blockingGet()
+        var committed = false
+        try {
+            holder.preparedQuery(GRAPH_LOCK_SQL).rxExecute(Tuple.tuple()).blockingGet()
+            val pending = CompletableFuture.supplyAsync {
+                runCatching { repository.activateBillOfMaterial(bomId, "g3a-act-$suffix", actor, org).blockingGet() }
+            }
+            Thread.sleep(500)
+            assertFalse(pending.isDone, "Activation must wait for the graph lock held by another transaction")
+
+            transaction.rxCommit().blockingAwait()
+            committed = true
+            val outcome = pending.get(30, TimeUnit.SECONDS)
+
+            assertTrue(outcome.isSuccess, "Activation must complete after the graph lock is released")
+            assertEquals("ACTIVE", statusOf(bomId))
+        } finally {
+            if (!committed) {
+                transaction.rxRollback().blockingAwait()
+            }
+            holder.close()
+            deleteProduct(product)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun lifecycleDeprecationWaitsForGraphLock() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-G3D-$suffix")
+        val actor = "repo-actor-$suffix"
+        val org = "repo-org-$suffix"
+        val bomId = createDraft(product, 1, actor, org, "g3d-draft-$suffix").getString("bomId")
+        val holder = pool.rxGetConnection().blockingGet()
+        val transaction = holder.rxBegin().blockingGet()
+        var committed = false
+        try {
+            holder.preparedQuery(GRAPH_LOCK_SQL).rxExecute(Tuple.tuple()).blockingGet()
+            val pending = CompletableFuture.supplyAsync {
+                runCatching { repository.deprecateBillOfMaterial(bomId, "g3d-dep-$suffix", actor, org).blockingGet() }
+            }
+            Thread.sleep(500)
+            assertFalse(pending.isDone, "Deprecation must wait for the graph lock held by another transaction")
+
+            transaction.rxCommit().blockingAwait()
+            committed = true
+            val outcome = pending.get(30, TimeUnit.SECONDS)
+
+            assertTrue(outcome.isSuccess, "Deprecation must complete after the graph lock is released")
+            assertEquals("DEPRECATED", statusOf(bomId))
+        } finally {
+            if (!committed) {
+                transaction.rxRollback().blockingAwait()
+            }
+            holder.close()
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun lifecycleValidationRejectsBeforeDatabase() {
+        val missingBomId = UUID.randomUUID().toString()
+        val actor = "repo-actor-validation"
+        val org = "repo-org-validation"
+        assertEquals(
+            "bomId is required",
+            assertFailsWith<ManufacturingBomValidation> { repository.activateBillOfMaterial(" ", null, actor, org).blockingGet() }.message
+        )
+        assertEquals(
+            "actorSubject is required",
+            assertFailsWith<ManufacturingBomValidation> {
+                repository.deprecateBillOfMaterial(missingBomId, null, " ", org).blockingGet()
+            }.message
+        )
+        assertEquals(
+            "Idempotency-Key must not be blank",
+            assertFailsWith<ManufacturingBomValidation> {
+                repository.activateBillOfMaterial(missingBomId, "   ", actor, org).blockingGet()
+            }.message
+        )
+        assertEquals(
+            "Idempotency-Key must be at most 128 characters",
+            assertFailsWith<ManufacturingBomValidation> {
+                repository.deprecateBillOfMaterial(missingBomId, "k".repeat(129), actor, org).blockingGet()
+            }.message
+        )
+    }
+
+    @Test
+    fun catalogRejectsTypeChangeForBomFinishedProduct() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-B1-$suffix")
+        val bomId = insertBillOfMaterial(product, 1, "DRAFT")
+        try {
+            val error = assertFailsWith<Exception> {
+                productRepository.updateProduct(product, "Renamed $suffix", "SERVICE", null, null, JsonObject()).blockingGet()
+            }
+
+            assertEquals(PRODUCT_REFERENCED_MESSAGE, rootMessage(error))
+            assertEquals("STOCK", productTypeOf(product))
+        } finally {
+            deleteBillOfMaterial(bomId)
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun catalogRejectsTypeChangeForBomComponent() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val host = createProduct("CH6-B2H-$suffix")
+        val component = createProduct("CH6-B2C-$suffix")
+        val hostBom = insertBillOfMaterial(host, 1, "DRAFT")
+        insertBomLine(hostBom, component, skuOf(component), "1.0", "0", 1)
+        try {
+            val error = assertFailsWith<Exception> {
+                productRepository.updateProduct(component, "Renamed $suffix", "SERVICE", null, null, JsonObject()).blockingGet()
+            }
+
+            assertEquals(PRODUCT_REFERENCED_MESSAGE, rootMessage(error))
+            assertEquals("STOCK", productTypeOf(component))
+        } finally {
+            deleteBillOfMaterial(hostBom)
+            deleteProduct(host)
+            deleteProduct(component)
+        }
+    }
+
+    @Test
+    fun catalogRejectsBaseUomChangeWhenReferenced() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-B3-$suffix")
+        val bomId = insertBillOfMaterial(product, 1, "DRAFT")
+        val kilogram = scalar("SELECT uom_id AS value FROM unit_of_measure WHERE code = 'KG'") as String
+        try {
+            val error = assertFailsWith<Exception> {
+                productRepository.updateProduct(product, "Renamed $suffix", "STOCK", kilogram, null, JsonObject()).blockingGet()
+            }
+
+            assertEquals(PRODUCT_REFERENCED_MESSAGE, rootMessage(error))
+            assertEquals(TestDatabase.SEED_UOM_UNIT, baseUomOf(product))
+        } finally {
+            deleteBillOfMaterial(bomId)
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun catalogAllowsUnreferencedUnitAndTypeChanges() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-B4-$suffix")
+        val kilogram = scalar("SELECT uom_id AS value FROM unit_of_measure WHERE code = 'KG'") as String
+        try {
+            val updated = productRepository.updateProduct(product, "Renamed $suffix", "SERVICE", kilogram, null, JsonObject())
+                .blockingGet()
+
+            assertEquals("SERVICE", updated.getString("productType"))
+            assertEquals(kilogram, updated.getString("baseUom"))
+            assertEquals("SERVICE", productTypeOf(product))
+        } finally {
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun catalogChangeWaitsForGraphLock() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-B5-$suffix")
+        val holder = pool.rxGetConnection().blockingGet()
+        val transaction = holder.rxBegin().blockingGet()
+        var committed = false
+        try {
+            holder.preparedQuery(GRAPH_LOCK_SQL).rxExecute(Tuple.tuple()).blockingGet()
+            val pending = CompletableFuture.supplyAsync {
+                runCatching { productRepository.updateProduct(product, "Renamed Waiting $suffix", "STOCK", null, null, JsonObject()).blockingGet() }
+            }
+            Thread.sleep(500)
+            assertFalse(pending.isDone, "Catalog change must wait for the graph lock held by another transaction")
+
+            transaction.rxCommit().blockingAwait()
+            committed = true
+            val outcome = pending.get(30, TimeUnit.SECONDS)
+
+            assertTrue(outcome.isSuccess, "Catalog change must complete after the graph lock is released")
+            assertEquals("Renamed Waiting $suffix", outcome.getOrThrow().getString("name"))
+        } finally {
+            if (!committed) {
+                transaction.rxRollback().blockingAwait()
+            }
+            holder.close()
+            deleteProduct(product)
+        }
+    }
+
+    @Test
+    fun catalogDeactivationRejectedWhenReferencedAllowedWhenUnreferenced() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val referenced = createProduct("CH6-B6R-$suffix")
+        val host = createProduct("CH6-B6H-$suffix")
+        val free = createProduct("CH6-B6F-$suffix")
+        val hostBom = insertBillOfMaterial(host, 1, "DRAFT")
+        insertBomLine(hostBom, referenced, skuOf(referenced), "1.0", "0", 1)
+        try {
+            val deleteError = assertFailsWith<Exception> { productRepository.deleteProduct(referenced).blockingGet() }
+            assertEquals(PRODUCT_REFERENCED_MESSAGE, rootMessage(deleteError))
+            val updateError = assertFailsWith<Exception> {
+                productRepository.updateProduct(referenced, "Still Referenced", "STOCK", null, false, JsonObject()).blockingGet()
+            }
+            assertEquals(PRODUCT_REFERENCED_MESSAGE, rootMessage(updateError))
+            assertTrue(activeOf(referenced), "A referenced product must stay active")
+
+            productRepository.deleteProduct(free).blockingGet()
+            assertFalse(activeOf(free), "An unreferenced product may be deactivated")
+        } finally {
+            deleteBillOfMaterial(hostBom)
+            deleteProduct(host)
+            deleteProduct(referenced)
+        }
+    }
+
+    @Test
+    fun catalogRejectsTypeChangeForWorkOrderProduct() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_SKIP_REASON)
+        val suffix = suffix()
+        val product = createProduct("CH6-B7-$suffix")
+        val host = createProduct("CH6-B7H-$suffix")
+        val hostBom = insertBillOfMaterial(host, 1, "DRAFT")
+        val workOrderId = UUID.randomUUID().toString()
+        insertWorkOrder(workOrderId, "WO-CH6-B7-$suffix", product, hostBom, firstLocationId())
+        try {
+            val error = assertFailsWith<Exception> {
+                productRepository.updateProduct(product, "Renamed $suffix", "SERVICE", null, null, JsonObject()).blockingGet()
+            }
+
+            assertEquals(PRODUCT_REFERENCED_MESSAGE, rootMessage(error))
+            assertEquals("STOCK", productTypeOf(product))
+        } finally {
+            deleteWorkOrder(workOrderId)
+            deleteBillOfMaterial(hostBom)
+            deleteProduct(host)
+            deleteProduct(product)
+        }
+    }
+
+    private fun createDraftWithLine(
+        product: String,
+        component: String,
+        version: Int,
+        actor: String,
+        org: String,
+        key: String
+    ): String {
+        val bomId = createDraft(product, version, actor, org, "draft-$key").getString("bomId")
+        addLine(bomId, component, "1.0", "0", 1, "line-$key", actor, org)
+        return bomId
+    }
+
+    private fun activate(bomId: String, key: String, actor: String, org: String): JsonObject =
+        repository.activateBillOfMaterial(bomId, key, actor, org).blockingGet()
+
+    private fun deprecate(bomId: String, key: String, actor: String, org: String): JsonObject =
+        repository.deprecateBillOfMaterial(bomId, key, actor, org).blockingGet()
+
+    private fun activeBomIdOf(productId: String): String? =
+        scalar("SELECT bom_id AS value FROM bill_of_material WHERE product_id = $1 AND status = 'ACTIVE'::bom_status", productId) as String?
+
+    private fun statusOf(bomId: String): String =
+        scalar("SELECT status::text AS value FROM bill_of_material WHERE bom_id = $1", bomId) as String
+
+    private fun skuOf(productId: String): String =
+        scalar("SELECT sku AS value FROM product WHERE product_id = $1", productId) as String
+
+    private fun productTypeOf(productId: String): String =
+        scalar("SELECT product_type::text AS value FROM product WHERE product_id = $1", productId) as String
+
+    private fun baseUomOf(productId: String): String =
+        scalar("SELECT base_uom AS value FROM product WHERE product_id = $1", productId) as String
+
+    private fun activeOf(productId: String): Boolean =
+        scalar("SELECT active AS value FROM product WHERE product_id = $1", productId) as Boolean
+
     private fun addLine(
         bomId: String,
         componentProductId: String,
@@ -1270,8 +2022,21 @@ class ManufacturingBomRepositoryTest {
             .blockingGet()
             .getString("productId")
 
+    // RxJava blockingGet wraps the checked Exception from ProductRepository in a RuntimeException, so match the cause chain.
+    private fun isReferencedRefusal(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.any { it.message == PRODUCT_REFERENCED_MESSAGE }
+
+    private fun rootMessage(error: Throwable): String? = generateSequence(error) { it.cause }.last().message
+
     private fun deleteProduct(productId: String) {
-        productRepository.deleteProduct(productId).blockingGet()
+        try {
+            productRepository.deleteProduct(productId).blockingGet()
+        } catch (error: Exception) {
+            // G6-C (block): a product still referenced by a BOM or work order stays active as disposable-database residue.
+            if (!isReferencedRefusal(error)) {
+                throw error
+            }
+        }
     }
 
     private fun insertBillOfMaterial(productId: String, version: Int, status: String): String {
@@ -1325,14 +2090,14 @@ class ManufacturingBomRepositoryTest {
         )
 
         val RFC3339_UTC = Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z""")
-        val DISPOSABLE_DATABASE_NAME = Regex("""literp_chunk3_\d{14}""")
+        val DISPOSABLE_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
         const val FIXTURE_SKIP_REASON =
             "Fixture-writing test needs LITERP_TEST_PG_DATABASE=literp_chunk3_<UTC14> (G2=i); skipped so literp_test is not written"
 
         fun disposableFixtureDatabase(): Boolean =
             System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_DATABASE_NAME.matches(it) } ?: false
 
-        val DISPOSABLE_CHUNK4_DATABASE_NAME = Regex("""literp_chunk4_\d{14}""")
+        val DISPOSABLE_CHUNK4_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
         const val CHUNK4_SKIP_REASON =
             "Chunk 4 write-path test needs LITERP_TEST_PG_DATABASE=literp_chunk4_<UTC14> (G4-B=i); skipped so literp_test is not written"
 
@@ -1348,11 +2113,28 @@ class ManufacturingBomRepositoryTest {
         const val SCRAP_VALIDATION_MESSAGE = "scrapPercentage must be from 0 through 100 with at most 2 decimal places"
         const val SEQUENCE_VALIDATION_MESSAGE = "sequence must be a positive integer"
 
-        val DISPOSABLE_CHUNK5_DATABASE_NAME = Regex("""literp_chunk5_\d{14}""")
+        val DISPOSABLE_CHUNK5_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
         const val CHUNK5_SKIP_REASON =
             "Chunk 5 write-path test needs LITERP_TEST_PG_DATABASE=literp_chunk5_<UTC14> (G5-B=i); skipped so literp_test is not written"
 
         fun disposableChunk5Database(): Boolean =
             System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_CHUNK5_DATABASE_NAME.matches(it) } ?: false
+
+        val DISPOSABLE_CHUNK6_DATABASE_NAME = Regex("""literp_chunk6_\d{14}""")
+        const val CHUNK6_SKIP_REASON =
+            "Chunk 6 lifecycle test needs LITERP_TEST_PG_DATABASE=literp_chunk6_<UTC14> (G6-B=i); skipped so literp_test is not written"
+
+        fun disposableChunk6Database(): Boolean =
+            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_CHUNK6_DATABASE_NAME.matches(it) } ?: false
+
+        const val PRODUCT_REFERENCED_MESSAGE = "Product is referenced by a bill of material or work order"
+        const val DEPRECATED_ACTIVATION_MESSAGE = "Bill of material is deprecated and cannot be activated"
+        const val NO_LINES_MESSAGE = "Bill of material has no lines"
+        const val STALE_SKU_MESSAGE = "Bill of material line SKU is stale"
+        const val CYCLE_MESSAGE = "Bill of material would create a cycle"
+        const val REFERENCED_BY_WORK_ORDER_MESSAGE = "Bill of material is referenced by a work order"
+        const val SELF_REFERENCE_MESSAGE = "Finished product cannot be a component of its own bill of material"
+        const val NOT_STOCK_COMPONENT_MESSAGE = "Component product must be an active STOCK product"
+        const val ACTIVATION_CONFLICT_MESSAGE = "Bill of material activation conflicts with another active version"
     }
 }

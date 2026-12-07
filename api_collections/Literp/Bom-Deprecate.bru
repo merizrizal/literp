@@ -12,7 +12,7 @@ post {
 docs {
   operationId: deprecateBillOfMaterial
   request: POST /api/v1/manufacturing/boms/{bomId}/deprecate
-  status: Authenticated placeholder; returns 501 NOT_IMPLEMENTED in this slice.
+  status: Implemented lifecycle write; returns 200 after authentication and capability checks. Idempotency-Key is optional and is recorded with the lifecycle event.
 }
 
 settings {

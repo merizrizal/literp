@@ -83,13 +83,11 @@ lookup operations remain safe authenticated placeholders that return
 **Location:** `manufacturing-bom.yaml` / `manufacturing-bom.json`
 
 Publish the authenticated contract for bill-of-material definition and lifecycle
-operations. The list and detail reads are implemented read-only operations
-(`200`, `404` for a missing BOM, `400` for invalid input). Create and draft
-update are implemented draft writes (`201` and `200`). The three draft line
-operations are implemented (add `201`, update `200`, remove `204`). The two
-remaining mutation operations (activate and deprecate) are safe placeholders
-that return `501 NOT_IMPLEMENTED` after authentication and capability checks;
-no activation or deprecation behavior is implemented yet.
+operations. All nine operations are implemented: the list and detail reads
+(`200`, `404` for a missing BOM, `400` for invalid input), create and draft
+update (`201` and `200`), the three draft line operations (add `201`, update
+`200`, remove `204`), and the two repeat-safe lifecycle writes (activate and
+deprecate, each `200`). No BOM operation returns `501`.
 
 **Documentation:** See [manufacturing-bom-README.md](manufacturing-bom-README.md) for contract and status details.
 

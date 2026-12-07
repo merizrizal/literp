@@ -26,6 +26,10 @@ public interface ManufacturingBomService {
 
     Future<Void> removeBillOfMaterialLine(String bomId, String bomLineId, String actorSubject, String organizationId);
 
+    Future<JsonObject> activateBillOfMaterial(String bomId, String idempotencyKey, String actorSubject, String organizationId);
+
+    Future<JsonObject> deprecateBillOfMaterial(String bomId, String idempotencyKey, String actorSubject, String organizationId);
+
     static ManufacturingBomService createProxy(Vertx vertx) {
         return new ManufacturingBomServiceVertxEBProxy(vertx, ADDRESS);
     }

@@ -363,6 +363,218 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
         }.onErrorResumeNext { error -> Single.error<Unit>(error.toBillOfMaterialWriteFailure()) }
     }
 
+    fun activateBillOfMaterial(
+        bomId: String,
+        idempotencyKey: String?,
+        actorSubject: String,
+        organizationId: String
+    ): Single<JsonObject> = Single.defer {
+        val normalizedBomId = requiredValue(bomId, "bomId", MAX_BOM_ID_LENGTH)
+        val normalizedKey = optionalIdempotencyKey(idempotencyKey)
+        val normalizedActorSubject = requiredValue(actorSubject, "actorSubject", MAX_ACTOR_LENGTH)
+        requiredValue(organizationId, "organizationId", MAX_ACTOR_LENGTH)
+
+        inTransaction { connection ->
+            takeGraphLock(connection)
+                .flatMap { lockBillOfMaterial(connection, normalizedBomId) }
+                .flatMap { header ->
+                    when (header.getString("bom_status_text")) {
+                        ACTIVE_STATUS -> readDetail(connection, normalizedBomId)
+                        DEPRECATED_STATUS ->
+                            Single.error<JsonObject>(ManufacturingBomConflict(DEPRECATED_ACTIVATION_MESSAGE))
+                        DRAFT_STATUS -> activateDraft(connection, header, normalizedActorSubject, normalizedKey)
+                        else -> Single.error<JsonObject>(ManufacturingBomConflict(NOT_DRAFT_MESSAGE))
+                    }
+                }
+        }.onErrorResumeNext { error -> Single.error<JsonObject>(error.toBillOfMaterialWriteFailure()) }
+    }
+
+    fun deprecateBillOfMaterial(
+        bomId: String,
+        idempotencyKey: String?,
+        actorSubject: String,
+        organizationId: String
+    ): Single<JsonObject> = Single.defer {
+        val normalizedBomId = requiredValue(bomId, "bomId", MAX_BOM_ID_LENGTH)
+        val normalizedKey = optionalIdempotencyKey(idempotencyKey)
+        val normalizedActorSubject = requiredValue(actorSubject, "actorSubject", MAX_ACTOR_LENGTH)
+        requiredValue(organizationId, "organizationId", MAX_ACTOR_LENGTH)
+
+        inTransaction { connection ->
+            takeGraphLock(connection)
+                .flatMap { lockBillOfMaterial(connection, normalizedBomId) }
+                .flatMap { header ->
+                    val currentStatus = header.getString("bom_status_text")
+                    if (currentStatus == DEPRECATED_STATUS) {
+                        readDetail(connection, normalizedBomId)
+                    } else {
+                        deprecateCurrentVersion(connection, normalizedBomId, currentStatus, normalizedActorSubject, normalizedKey)
+                    }
+                }
+        }.onErrorResumeNext { error -> Single.error<JsonObject>(error.toBillOfMaterialWriteFailure()) }
+    }
+
+    private fun activateDraft(
+        connection: SqlConnection,
+        header: Row,
+        actorSubject: String,
+        idempotencyKey: String?
+    ): Single<JsonObject> {
+        val bomId = header.getString("bom_id")
+        val productId = header.getString("product_id")
+        return requireNoWorkOrderReference(connection, bomId)
+            .flatMap { requireActivatableBillOfMaterial(connection, bomId, productId) }
+            .flatMap { requireNoActivationCycle(connection, bomId, productId) }
+            .flatMap { deprecatePriorActiveVersion(connection, bomId, productId, actorSubject) }
+            .flatMap { promoteDraft(connection, bomId, actorSubject, idempotencyKey) }
+            .flatMap { readDetail(connection, bomId) }
+    }
+
+    private fun deprecateCurrentVersion(
+        connection: SqlConnection,
+        bomId: String,
+        fromStatus: String,
+        actorSubject: String,
+        idempotencyKey: String?
+    ): Single<JsonObject> =
+        connection.preparedQuery(DEPRECATE_BILL_OF_MATERIAL_QUERY)
+            .rxExecute(Tuple.of(bomId, actorSubject))
+            .flatMap { updated ->
+                if (updated.rowCount() == 0) {
+                    Single.error<JsonObject>(ManufacturingBomConflict(STATE_CHANGED_MESSAGE))
+                } else {
+                    insertStatusEvent(connection, bomId, EVENT_DEPRECATED, fromStatus, DEPRECATED_STATUS, actorSubject, idempotencyKey)
+                        .flatMap { readDetail(connection, bomId) }
+                }
+            }
+
+    private fun requireActivatableBillOfMaterial(connection: SqlConnection, bomId: String, productId: String): Single<Unit> =
+        connection.preparedQuery(ACTIVATION_LINE_QUERY)
+            .rxExecute(Tuple.of(bomId))
+            .flatMap { lines ->
+                if (lines.size() == 0) {
+                    Single.error<Unit>(ManufacturingBomConflict(NO_LINES_MESSAGE))
+                } else {
+                    requireStockProduct(connection, productId)
+                        .flatMap { validateActivationLines(lines, productId) }
+                }
+            }
+
+    private fun validateActivationLines(lines: Iterable<Row>, productId: String): Single<Unit> {
+        lines.forEach { line ->
+            if (line.getString("product_type") != STOCK_PRODUCT_TYPE || line.getBoolean("active") != true) {
+                return Single.error<Unit>(ManufacturingBomConflict(COMPONENT_NOT_STOCK_MESSAGE))
+            }
+            if (line.getString("component_sku") != line.getString("current_sku")) {
+                return Single.error<Unit>(ManufacturingBomConflict(STALE_SKU_MESSAGE))
+            }
+            if (line.getString("component_product_id") == productId) {
+                return Single.error<Unit>(ManufacturingBomConflict(SELF_REFERENCE_MESSAGE))
+            }
+        }
+        return Single.just(Unit)
+    }
+
+    private fun requireNoActivationCycle(connection: SqlConnection, bomId: String, productId: String): Single<Unit> =
+        connection.preparedQuery(ACTIVATION_CYCLE_QUERY)
+            .rxExecute(Tuple.of(productId, bomId))
+            .flatMap { rows ->
+                if (rows.size() > 0) {
+                    Single.error<Unit>(ManufacturingBomConflict(CYCLE_MESSAGE))
+                } else {
+                    Single.just(Unit)
+                }
+            }
+
+    private fun deprecatePriorActiveVersion(
+        connection: SqlConnection,
+        bomId: String,
+        productId: String,
+        actorSubject: String
+    ): Single<Unit> =
+        connection.preparedQuery(PRIOR_ACTIVE_VERSION_QUERY)
+            .rxExecute(Tuple.of(productId, bomId))
+            .flatMap { priorRows ->
+                if (priorRows.size() == 0) {
+                    Single.just(Unit)
+                } else {
+                    val priorBomId = priorRows.first().getString("bom_id")
+                    connection.preparedQuery(SUPERSEDE_BILL_OF_MATERIAL_QUERY)
+                        .rxExecute(Tuple.of(priorBomId, actorSubject))
+                        .flatMap { updated ->
+                            if (updated.rowCount() == 0) {
+                                Single.error<Unit>(ManufacturingBomConflict(STATE_CHANGED_MESSAGE))
+                            } else {
+                                insertStatusEvent(
+                                    connection,
+                                    priorBomId,
+                                    EVENT_SUPERSEDED,
+                                    ACTIVE_STATUS,
+                                    DEPRECATED_STATUS,
+                                    actorSubject,
+                                    null
+                                )
+                            }
+                        }
+                }
+            }
+
+    private fun promoteDraft(
+        connection: SqlConnection,
+        bomId: String,
+        actorSubject: String,
+        idempotencyKey: String?
+    ): Single<Unit> =
+        connection.preparedQuery(PROMOTE_BILL_OF_MATERIAL_QUERY)
+            .rxExecute(Tuple.of(bomId, actorSubject))
+            .flatMap { updated ->
+                if (updated.rowCount() == 0) {
+                    Single.error<Unit>(ManufacturingBomConflict(STATE_CHANGED_MESSAGE))
+                } else {
+                    insertStatusEvent(connection, bomId, EVENT_ACTIVATED, DRAFT_STATUS, ACTIVE_STATUS, actorSubject, idempotencyKey)
+                }
+            }
+
+    private fun insertStatusEvent(
+        connection: SqlConnection,
+        bomId: String,
+        eventType: String,
+        fromStatus: String,
+        toStatus: String,
+        actorSubject: String,
+        idempotencyKey: String?
+    ): Single<Unit> =
+        connection.preparedQuery(INSERT_STATUS_EVENT_QUERY)
+            .rxExecute(
+                Tuple.from(listOf(UUID.randomUUID().toString(), bomId, eventType, fromStatus, toStatus, actorSubject, idempotencyKey))
+            )
+            .map { }
+
+    private fun readDetail(connection: SqlConnection, bomId: String): Single<JsonObject> =
+        connection.preparedQuery(BILL_OF_MATERIAL_HEADER_QUERY)
+            .rxExecute(Tuple.of(bomId))
+            .flatMap { headerRows ->
+                val header = headerRows.firstOrNull()
+                    ?: return@flatMap Single.error<JsonObject>(ManufacturingBomNotFound(BILL_OF_MATERIAL_NOT_FOUND_MESSAGE))
+                readLines(connection, bomId).map { lines ->
+                    billOfMaterialJson(header).put("lines", lines)
+                }
+            }
+
+    private fun optionalIdempotencyKey(value: String?): String? {
+        if (value == null) {
+            return null
+        }
+        val normalized = value.trim()
+        if (normalized.isEmpty()) {
+            throw ManufacturingBomValidation(BLANK_IDEMPOTENCY_KEY_MESSAGE)
+        }
+        if (normalized.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            throw ManufacturingBomValidation("Idempotency-Key must be at most $MAX_IDEMPOTENCY_KEY_LENGTH characters")
+        }
+        return normalized
+    }
+
     private fun lockBillOfMaterial(connection: SqlConnection, bomId: String): Single<Row> =
         connection.preparedQuery(LOCK_BILL_OF_MATERIAL_QUERY)
             .rxExecute(Tuple.of(bomId))
@@ -770,6 +982,7 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
         constraintName(this) == UNIQUE_PRODUCT_VERSION_CONSTRAINT -> ManufacturingBomConflict(VERSION_EXISTS_MESSAGE)
         constraintName(this) == UNIQUE_LINE_COMPONENT_CONSTRAINT -> ManufacturingBomConflict(COMPONENT_EXISTS_MESSAGE)
         constraintName(this) == UNIQUE_LINE_SEQUENCE_CONSTRAINT -> ManufacturingBomConflict(SEQUENCE_EXISTS_MESSAGE)
+        constraintName(this) == UNIQUE_ONE_ACTIVE_CONSTRAINT -> ManufacturingBomConflict(ACTIVATION_CONFLICT_MESSAGE)
         isForeignKeyViolation(this) -> ManufacturingBomNotFound(PRODUCT_NOT_FOUND_MESSAGE)
         else -> this
     }
@@ -885,6 +1098,90 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
         const val BILL_OF_MATERIAL_NOT_FOUND_MESSAGE = "Bill of material not found"
         const val INVALID_STATUS_MESSAGE = "status must be DRAFT, ACTIVE, or DEPRECATED"
         val BILL_OF_MATERIAL_STATUSES = setOf("DRAFT", "ACTIVE", "DEPRECATED")
+
+        const val ACTIVE_STATUS = "ACTIVE"
+        const val DEPRECATED_STATUS = "DEPRECATED"
+        const val EVENT_ACTIVATED = "ACTIVATED"
+        const val EVENT_SUPERSEDED = "SUPERSEDED"
+        const val EVENT_DEPRECATED = "DEPRECATED"
+        const val UNIQUE_ONE_ACTIVE_CONSTRAINT = "uq_bill_of_material_one_active_per_product"
+        const val BLANK_IDEMPOTENCY_KEY_MESSAGE = "Idempotency-Key must not be blank"
+        const val DEPRECATED_ACTIVATION_MESSAGE = "Bill of material is deprecated and cannot be activated"
+        const val NO_LINES_MESSAGE = "Bill of material has no lines"
+        const val STALE_SKU_MESSAGE = "Bill of material line SKU is stale"
+        const val CYCLE_MESSAGE = "Bill of material would create a cycle"
+        const val ACTIVATION_CONFLICT_MESSAGE = "Bill of material activation conflicts with another active version"
+        const val STATE_CHANGED_MESSAGE = "Bill of material state changed during the command"
+
+        val ACTIVATION_LINE_QUERY = """
+            SELECT line.bom_line_id, line.component_product_id, line.component_sku, product.sku AS current_sku,
+                   product.product_type::text AS product_type, product.active
+            FROM bom_line line
+            LEFT JOIN product ON product.product_id = line.component_product_id
+            WHERE line.bom_id = $1
+            ORDER BY line.sequence ASC, line.bom_line_id ASC
+        """.trimIndent()
+
+        val ACTIVATION_CYCLE_QUERY = """
+            WITH RECURSIVE graph_edges(parent_product_id, child_product_id) AS (
+                SELECT $1::varchar, line.component_product_id
+                FROM bom_line line
+                WHERE line.bom_id = $2
+                UNION
+                SELECT bom.product_id::varchar, line.component_product_id
+                FROM bill_of_material bom
+                JOIN bom_line line ON line.bom_id = bom.bom_id
+                WHERE bom.status = 'ACTIVE'::bom_status
+                  AND bom.product_id::varchar <> $1::varchar
+            ),
+            reachable(product_id) AS (
+                SELECT edge.child_product_id
+                FROM graph_edges edge
+                WHERE edge.parent_product_id = $1::varchar
+                UNION
+                SELECT edge.child_product_id
+                FROM reachable
+                JOIN graph_edges edge ON edge.parent_product_id = reachable.product_id
+            )
+            SELECT 1
+            FROM reachable
+            WHERE product_id = $1::varchar
+            LIMIT 1
+        """.trimIndent()
+
+        val PRIOR_ACTIVE_VERSION_QUERY = """
+            SELECT bom_id
+            FROM bill_of_material
+            WHERE product_id = $1
+              AND bom_id <> $2
+              AND status = 'ACTIVE'::bom_status
+        """.trimIndent()
+
+        val SUPERSEDE_BILL_OF_MATERIAL_QUERY = """
+            UPDATE bill_of_material
+            SET status = 'DEPRECATED'::bom_status, updated_by = $2, updated_at = NOW()
+            WHERE bom_id = $1
+              AND status = 'ACTIVE'::bom_status
+        """.trimIndent()
+
+        val PROMOTE_BILL_OF_MATERIAL_QUERY = """
+            UPDATE bill_of_material
+            SET status = 'ACTIVE'::bom_status, updated_by = $2, updated_at = NOW()
+            WHERE bom_id = $1
+              AND status = 'DRAFT'::bom_status
+        """.trimIndent()
+
+        val DEPRECATE_BILL_OF_MATERIAL_QUERY = """
+            UPDATE bill_of_material
+            SET status = 'DEPRECATED'::bom_status, updated_by = $2, updated_at = NOW()
+            WHERE bom_id = $1
+              AND status IN ('DRAFT'::bom_status, 'ACTIVE'::bom_status)
+        """.trimIndent()
+
+        val INSERT_STATUS_EVENT_QUERY = """
+            INSERT INTO bill_of_material_event (event_id, bom_id, event_type, from_status, to_status, actor_subject, idempotency_key, created_at)
+            VALUES ($1, $2, $3, $4::bom_status, $5::bom_status, $6, $7, NOW())
+        """.trimIndent()
 
         val BILL_OF_MATERIAL_HEADER_QUERY = """
             SELECT bom_id, product_id, bom_version, status::text AS bom_status_text, created_at, updated_at
