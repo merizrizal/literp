@@ -815,6 +815,208 @@ class ManufacturingBomHttpIntegrationTest {
         }
     }
 
+    @Test
+    fun integratedBomLifecycleAcceptance() {
+        assumeTrue(disposableChunk7Database(), CHUNK7_FIXTURE_SKIP_REASON)
+        val write = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val read = securityFixture.authorization(capabilities = setOf("manufacturing.bom.read"))
+        val finished = createProduct("CH7-P1-${suffix()}")
+        val componentOne = createProduct("CH7-C1-${suffix()}")
+        val componentTwo = createProduct("CH7-C2-${suffix()}")
+        val componentThree = createProduct("CH7-C3-${suffix()}")
+        try {
+            assertEquals("ACTIVE", statusOfBom(SEED_BOM_ID), "Seed BOM must be ACTIVE before acceptance")
+            val seedReferences = countWorkOrdersOf(SEED_BOM_ID)
+            assertTrue(seedReferences > 0, "Seed work orders must reference the seed BOM before acceptance")
+
+            // Steps 1-2: draft version 1 with two component lines.
+            val v1 = createDraftBom(finished, write, "acc-v1-${suffix()}")
+            assertEquals("DRAFT", statusOfBom(v1))
+            val lineOne = addLine(v1, componentOne, "1.5", "2.5", 1, write)
+            val lineTwo = addLine(v1, componentTwo, "2.0", "0", 2, write)
+
+            // Step 3: reorder with serial updates through a temporary free sequence (C1 to 3, then C2 to 1).
+            http.expect(
+                "PUT",
+                "/api/v1/manufacturing/boms/$v1/lines/$lineOne",
+                200,
+                body = lineUpdateBody("1.5", "2.5", 3),
+                headers = write
+            )
+            http.expect(
+                "PUT",
+                "/api/v1/manufacturing/boms/$v1/lines/$lineTwo",
+                200,
+                body = lineUpdateBody("2.0", "0", 1),
+                headers = write
+            )
+            assertEquals(listOf(componentTwo, componentOne), linesInOrder(getBomData(v1, read)))
+
+            // Step 4: activate version 1.
+            val activatedV1 = http.expect(
+                "POST",
+                "/api/v1/manufacturing/boms/$v1/activate",
+                200,
+                headers = write + idempotency("acc-act1-${suffix()}")
+            )
+            assertEquals("ACTIVE", requireNotNull(activatedV1.json).getJsonObject("data").getString("status"))
+            val detailV1 = getBomData(v1, read)
+            assertEquals("ACTIVE", detailV1.getString("status"))
+            assertEquals(listOf(componentTwo, componentOne), linesInOrder(detailV1))
+
+            // Step 5: create and activate version 2; the prior ACTIVE version is deprecated in the same transaction.
+            val v2 = requireNotNull(
+                http.expect(
+                    "POST",
+                    "/api/v1/manufacturing/boms",
+                    201,
+                    body = bomBody(finished, 2),
+                    headers = write + idempotency("acc-v2-${suffix()}")
+                ).json
+            ).getJsonObject("data").getString("bomId")
+            val lineThree = addLine(v2, componentThree, "1.0", "0", 1, write)
+            http.expect("POST", "/api/v1/manufacturing/boms/$v2/activate", 200, headers = write + idempotency("acc-act2-${suffix()}"))
+            assertEquals("DEPRECATED", getBomData(v1, read).getString("status"))
+            assertEquals("DEPRECATED", statusOfBom(v1))
+            assertEquals("ACTIVE", getBomData(v2, read).getString("status"))
+            assertEquals("ACTIVE", statusOfBom(v2))
+            assertEquals(1L, activeCountOf(finished), "Exactly one ACTIVE version must remain for the finished product")
+
+            // Step 6: immutability. Each rejected write must leave the stored row unchanged.
+            val v1Snapshot = bomSnapshot(v1)
+            assertConflictEnvelope(http.request("PUT", "/api/v1/manufacturing/boms/$v1", bomBody(finished, 7), write))
+            assertConflictEnvelope(
+                http.request(
+                    "POST",
+                    "/api/v1/manufacturing/boms/$v1/lines",
+                    lineBody(componentThree, "1.0", "0", 9),
+                    write + idempotency("acc-v1-line-${suffix()}")
+                )
+            )
+            assertEquals(v1Snapshot, bomSnapshot(v1))
+
+            val lineThreeSnapshot = lineSnapshot(lineThree)
+            assertConflictEnvelope(
+                http.request("PUT", "/api/v1/manufacturing/boms/$v2/lines/$lineThree", lineUpdateBody("2.0", "0", 2), write)
+            )
+            assertConflictEnvelope(http.request("DELETE", "/api/v1/manufacturing/boms/$v2/lines/$lineThree", headers = write))
+            assertEquals(lineThreeSnapshot, lineSnapshot(lineThree))
+            assertEquals("ACTIVE", statusOfBom(v2))
+
+            // Step 7: cycle. C3 -> P1 closes P1 -> C3 through the ACTIVE version 2, so the candidate must stay DRAFT.
+            val cycleBom = createDraftBom(componentThree, write, "acc-cycle-${suffix()}")
+            addLine(cycleBom, finished, "1.0", "0", 1, write)
+            assertActivationConflict(cycleBom, write)
+
+            // Step 8: deprecate version 2, repeat the deprecation, then reject reactivation of the deprecated target.
+            http.expect("POST", "/api/v1/manufacturing/boms/$v2/deprecate", 200, headers = write + idempotency("acc-dep2-${suffix()}"))
+            assertEquals("DEPRECATED", statusOfBom(v2))
+            val repeat = http.expect(
+                "POST",
+                "/api/v1/manufacturing/boms/$v2/deprecate",
+                200,
+                headers = write + idempotency("acc-dep2b-${suffix()}")
+            )
+            assertEquals("DEPRECATED", requireNotNull(repeat.json).getJsonObject("data").getString("status"))
+            assertEquals(1L, eventCountOf(v2, "DEPRECATED"))
+            assertActivationConflict(v2, write, expectedStatus = "DEPRECATED")
+            assertEquals(0L, activeCountOf(finished), "No ACTIVE version remains after the final deprecation")
+
+            // Seed regression: the seed BOM and its work-order references are untouched by the acceptance flow.
+            assertEquals("ACTIVE", statusOfBom(SEED_BOM_ID))
+            assertEquals(seedReferences, countWorkOrdersOf(SEED_BOM_ID))
+        } finally {
+            listOf(finished, componentOne, componentTwo, componentThree).forEach { deleteFixtureProduct(it) }
+        }
+    }
+
+    @Test
+    fun bomReferencedProductMutationReturnsConflictOverHttp() {
+        assumeTrue(disposableChunk6Database(), CHUNK6_FIXTURE_SKIP_REASON)
+        val bomWrite = securityFixture.authorization(capabilities = setOf("manufacturing.bom.write"))
+        val masterWrite = securityFixture.authorization(capabilities = setOf("master-data.write"))
+        val finished = createProduct("CH7-RP-${suffix()}")
+        val component = createProduct("CH7-RC-${suffix()}")
+        try {
+            val bomId = createDraftBom(finished, bomWrite, "ref-conflict-${suffix()}")
+            addLine(bomId, component, "1.0", "0", 1, bomWrite)
+            val before = productSnapshot(finished)
+
+            // Changing productType of a BOM-referenced product is refused through the production router with the standard 409 envelope.
+            val update = http.request(
+                "PUT",
+                "/api/v1/products/$finished",
+                JsonObject().put("name", "Chunk 7 Referenced Update").put("productType", "SERVICE").put("active", true),
+                masterWrite
+            )
+            assertConflictEnvelope(update)
+            assertEquals(before, productSnapshot(finished))
+
+            // Deleting a BOM-referenced product is refused the same way and leaves the product active.
+            assertConflictEnvelope(http.request("DELETE", "/api/v1/products/$finished", headers = masterWrite))
+            assertEquals(before, productSnapshot(finished))
+            assertEquals("STOCK|true", productSnapshot(finished))
+        } finally {
+            deleteFixtureProduct(finished)
+            deleteFixtureProduct(component)
+        }
+    }
+
+    private fun productSnapshot(productId: String): String =
+        scalarValue("SELECT product_type::text || '|' || active::text AS value FROM product WHERE product_id = $1", productId) as String
+
+    private fun addLine(
+        bomId: String,
+        componentProductId: String,
+        quantity: String,
+        scrap: String,
+        sequence: Int,
+        write: Map<String, String>
+    ): String =
+        requireNotNull(
+            http.expect(
+                "POST",
+                "/api/v1/manufacturing/boms/$bomId/lines",
+                201,
+                body = lineBody(componentProductId, quantity, scrap, sequence),
+                headers = write + idempotency("acc-line-${suffix()}")
+            ).json
+        ).getJsonObject("data").getString("bomLineId")
+
+    private fun getBomData(bomId: String, read: Map<String, String>): JsonObject =
+        requireNotNull(http.expect("GET", "/api/v1/manufacturing/boms/$bomId", 200, headers = read).json).getJsonObject("data")
+
+    private fun linesInOrder(data: JsonObject): List<String> {
+        val lines = data.getJsonArray("lines")
+        return (0 until lines.size()).map { lines.getJsonObject(it).getString("componentProductId") }
+    }
+
+    private fun assertConflictEnvelope(response: HttpResult) {
+        assertEquals(409, response.status)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 409, ErrorCodes.CONFLICT)
+    }
+
+    private fun activeCountOf(productId: String): Long =
+        (scalarValue("SELECT COUNT(*) AS value FROM bill_of_material WHERE product_id = $1 AND status = 'ACTIVE'", productId) as Number)
+            .toLong()
+
+    private fun countWorkOrdersOf(bomId: String): Long =
+        (scalarValue("SELECT COUNT(*) AS value FROM work_order WHERE bom_id = $1", bomId) as Number).toLong()
+
+    private fun bomSnapshot(bomId: String): String =
+        scalarValue(
+            "SELECT b.status::text || '|' || b.bom_version::text || '|' || " +
+                "(SELECT COUNT(*)::text FROM bom_line l WHERE l.bom_id = b.bom_id) AS value FROM bill_of_material b WHERE b.bom_id = $1",
+            bomId
+        ) as String
+
+    private fun lineSnapshot(bomLineId: String): String =
+        scalarValue(
+            "SELECT quantity_per_unit::text || '|' || scrap_percentage::text || '|' || sequence::text || '|' || " +
+                "component_product_id::text AS value FROM bom_line WHERE bom_line_id = $1",
+            bomLineId
+        ) as String
+
     private fun assertActivationConflict(bomId: String, write: Map<String, String>, expectedStatus: String = "DRAFT") {
         val response = http.request(
             "POST",
@@ -941,7 +1143,7 @@ class ManufacturingBomHttpIntegrationTest {
     private companion object {
         const val SEED_BOM_ID = "937bc40a-8a8b-48fd-ac1a-27f5afedfb6d"
         const val SEED_PRODUCT_ID = "ec848de5-e34f-4819-a345-0541f47a1230"
-        val DISPOSABLE_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
+        val DISPOSABLE_DATABASE_NAME = Regex("""literp_chunk[3-7]_\d{14}""")
         const val FIXTURE_SKIP_REASON =
             "Fixture-writing HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk3_<UTC14> (G2=i); skipped so literp_test is not written"
 
@@ -951,7 +1153,7 @@ class ManufacturingBomHttpIntegrationTest {
             return application != null && application == tests && DISPOSABLE_DATABASE_NAME.matches(application)
         }
 
-        val DISPOSABLE_CHUNK4_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
+        val DISPOSABLE_CHUNK4_DATABASE_NAME = Regex("""literp_chunk[3-7]_\d{14}""")
         const val CHUNK4_FIXTURE_SKIP_REASON =
             "Chunk 4 write-path HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk4_<UTC14> (G4-B=i); skipped so literp_test is not written"
 
@@ -962,7 +1164,7 @@ class ManufacturingBomHttpIntegrationTest {
         }
 
         const val SEED_BOM_LINE_ID = "38bc8d44-b8f6-4ca9-8d00-b25ea75ef535"
-        val DISPOSABLE_CHUNK5_DATABASE_NAME = Regex("""literp_chunk[3-6]_\d{14}""")
+        val DISPOSABLE_CHUNK5_DATABASE_NAME = Regex("""literp_chunk[3-7]_\d{14}""")
         const val CHUNK5_FIXTURE_SKIP_REASON =
             "Chunk 5 write-path HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk5_<UTC14> (G5-B=i); skipped so literp_test is not written"
 
@@ -972,7 +1174,7 @@ class ManufacturingBomHttpIntegrationTest {
             return application != null && application == tests && DISPOSABLE_CHUNK5_DATABASE_NAME.matches(application)
         }
 
-        val DISPOSABLE_CHUNK6_DATABASE_NAME = Regex("""literp_chunk6_\d{14}""")
+        val DISPOSABLE_CHUNK6_DATABASE_NAME = Regex("""literp_chunk[67]_\d{14}""")
         const val CHUNK6_FIXTURE_SKIP_REASON =
             "Chunk 6 lifecycle HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk6_<UTC14> (G6-B=i); skipped so literp_test is not written"
         const val PRODUCT_REFERENCED_MESSAGE = "Product is referenced by a bill of material or work order"
@@ -981,6 +1183,16 @@ class ManufacturingBomHttpIntegrationTest {
             val application = System.getenv("LITERP_PG_DATABASE")
             val tests = System.getenv("LITERP_TEST_PG_DATABASE")
             return application != null && application == tests && DISPOSABLE_CHUNK6_DATABASE_NAME.matches(application)
+        }
+
+        val DISPOSABLE_CHUNK7_DATABASE_NAME = Regex("""literp_chunk7_\d{14}""")
+        const val CHUNK7_FIXTURE_SKIP_REASON =
+            "Chunk 7 integrated acceptance HTTP test needs LITERP_PG_DATABASE and LITERP_TEST_PG_DATABASE set to the same literp_chunk7_<UTC14> (G7-B=i); skipped so literp_test is not written"
+
+        fun disposableChunk7Database(): Boolean {
+            val application = System.getenv("LITERP_PG_DATABASE")
+            val tests = System.getenv("LITERP_TEST_PG_DATABASE")
+            return application != null && application == tests && DISPOSABLE_CHUNK7_DATABASE_NAME.matches(application)
         }
 
         val NUMERIC_CASES = listOf(

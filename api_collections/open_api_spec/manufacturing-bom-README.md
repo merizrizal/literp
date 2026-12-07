@@ -56,10 +56,10 @@ Two capabilities are introduced: `manufacturing.bom.read` and
 no location-scope handler is applied. Writes are human-only; reads are allowed
 for human and service principals that hold the exact read capability.
 
-## Intended behavior (not implemented in this slice)
+## Contract rules
 
-These statements describe the approved target contract and are not yet
-enforced by a handler:
+The following rules are implemented. The BOM repository and HTTP tests cover
+them:
 
 - Create and add-line require a bounded `Idempotency-Key`. Activation and
   deprecation accept an optional key. Update and remove-line take none.
@@ -121,6 +121,6 @@ python scripts/verify_openapi_assets.py
 
 The verifier checks that every OpenAPI YAML/JSON pair exists, matches the Gradle
 application version, and is canonically equal. The contract test checks the nine
-Bruno requests, the JSON twin's routes, and the `501` placeholder documentation.
+Bruno requests, the JSON twin's routes, the success and required error responses, and that no BOM operation documents `501`.
 The authenticated HTTP test covers anonymous, POS-only, read-only, human-write,
 and service-principal cases through the production router.

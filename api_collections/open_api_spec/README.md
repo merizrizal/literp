@@ -262,7 +262,7 @@ The following APIs are planned for future implementation:
 
 ## Security
 
-All 41 business operations require an OAuth 2.0 bearer access token. The
+All 52 business operations require an OAuth 2.0 bearer access token. The
 runtime verifies RS256 signatures against a locally provisioned public JWKS and
 checks the exact issuer, audience, token lifetime, organization, capability,
 and applicable location/resource scope. The OpenAPI bundles declare this with
