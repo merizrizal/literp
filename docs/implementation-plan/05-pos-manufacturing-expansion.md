@@ -189,9 +189,9 @@ Done when:
 - [x] BOM lines can be managed without direct database edits
 - [x] BOM lifecycle behavior is tested and documented
 
-**Local acceptance evidence (Chunk 7; documentation and tests only, uncommitted):**
+**Local acceptance evidence (Chunk 7; documentation and tests only):**
 
-- Candidate: branch `phase-05-task-4` at base HEAD `348cf1252ed23656747e0bf934f10f41aa01e3d0` (Chunk 6). The Chunk 7 delta is uncommitted. The plan and ADS hashes matched the approved pre-edit state; no commit was made.
+- Candidate: branch `phase-05-task-4` at base HEAD `348cf1252ed23656747e0bf934f10f41aa01e3d0` (Chunk 6). The Chunk 7 delta is committed in `77c06cc` and merged in `03ed750`. The plan and ADS hashes matched the approved pre-edit state.
 - New tests: two. Post-review addition: `ManufacturingBomHttpIntegrationTest.bomReferencedProductMutationReturnsConflictOverHttp`, guarded by the existing `disposableChunk6Database()`, which proves over HTTP (with `master-data.write`) that `PUT /api/v1/products/{id}` changing `productType` and `DELETE /api/v1/products/{id}` on a BOM-referenced product both return 409 with the standard error envelope and leave `product_type` and `active` unchanged. Acceptance test: `ManufacturingBomHttpIntegrationTest.integratedBomLifecycleAcceptance`. It covers draft creation, serial line reordering, activation, supersession of the prior version, immutability of deprecated and active definitions, cycle rejection, and deprecation. It is guarded by `literp_chunk7_<UTC14>` and uses fresh products only.
 - Guard widening (test-only, approved under G7-B `i`): `literp_chunk[3-6]` became `literp_chunk[3-7]` on six guard lines, and `literp_chunk6_` became `literp_chunk[67]_` on two guard lines, across `ManufacturingBomRepositoryTest.kt` and `ManufacturingBomHttpIntegrationTest.kt`. A new strict guard, `disposableChunk7Database()`, was added for the integrated test.
 - Disposable database: `literp_chunk7_20261207025639`, created, migrated (`scripts/verify_migrations.py` exit 0, head `d5a1e9c3f7b2`), used, and dropped after verification. `literp_test` was not written.
@@ -207,7 +207,7 @@ Done when:
 - Formatter: none configured (NOT_RUN).
 - Security review: the new test and documentation lines contain no credential literals or token values. Capability checks use the fixture's exact capabilities.
 - Documentation debt not changed: `manufacturing-bom.yaml` `components/responses/NotImplemented` (lines 666–676) has no `$ref` and still says "not implemented yet". `AuthenticationHttpIntegrationTest.everyRegisteredBusinessOperationRejectsAnonymousRequests` does not include BOM routes. Each of the nine BOM operations has its own anonymous `401` assertion in `ManufacturingBomHttpIntegrationTest`.
-- Not claimed: external provider acceptance, deployment acceptance, native Bruno smoke, Task 05.5 or 05.6 behavior, CI execution of the DB-backed BOM tests, or independent review (pending; recommended before any commit or merge).
+- Not claimed: external provider acceptance, deployment acceptance, native Bruno smoke, Task 05.5 or 05.6 behavior, CI execution of the DB-backed BOM tests. Independent review has run with `NO_BLOCKING_FINDINGS` (not approval to merge); its repair for N1 and N2 was applied, and N3–N7 remain open.
 
 ### 05.5 Work Order And Production Run API
 
