@@ -872,7 +872,7 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
         idempotencyKey: String,
         requestFingerprint: String
     ): Single<CommandLedgerState> {
-        val scopeTuple = Tuple.of(organizationId, actorSubject, operationId, targetId, idempotencyKey)
+        val scopeTuple = Tuple.of(organizationId, actorSubject, operationId, targetId, idempotencyKey, BOM_COMMAND_ISSUER)
         return connection.preparedQuery(SELECT_COMMAND_LEDGER_QUERY)
             .rxExecute(scopeTuple)
             .flatMap { existing ->
@@ -889,6 +889,7 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
                                 .addString(targetId)
                                 .addString(idempotencyKey)
                                 .addString(requestFingerprint)
+                                .addString(BOM_COMMAND_ISSUER)
                         )
                         .flatMap { inserted ->
                             if (inserted.size() > 0) {
@@ -943,6 +944,7 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
                     .addInteger(responseStatus)
                     .addValue(responsePayload)
                     .addString(requestFingerprint)
+                    .addString(BOM_COMMAND_ISSUER)
             )
             .flatMap { result ->
                 if (result.rowCount() == 0) {
@@ -1095,6 +1097,8 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
         const val SELF_REFERENCE_MESSAGE = "Finished product cannot be a component of its own bill of material"
         const val VERSION_EXISTS_MESSAGE = "Bill of material version already exists for this product"
         const val IDEMPOTENCY_CONFLICT_MESSAGE = "Idempotency key conflict"
+        // Bill-of-material commands carry no trusted issuer; the ledger stores NULL for them.
+        val BOM_COMMAND_ISSUER: String? = null
         const val BILL_OF_MATERIAL_NOT_FOUND_MESSAGE = "Bill of material not found"
         const val INVALID_STATUS_MESSAGE = "status must be DRAFT, ACTIVE, or DEPRECATED"
         val BILL_OF_MATERIAL_STATUSES = setOf("DRAFT", "ACTIVE", "DEPRECATED")
@@ -1205,6 +1209,7 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
               AND operation_id = $3
               AND target_id = $4
               AND idempotency_key = $5
+              AND issuer IS NOT DISTINCT FROM $6
             FOR UPDATE
         """.trimIndent()
 
@@ -1216,10 +1221,11 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
                 operation_id,
                 target_id,
                 idempotency_key,
-                request_fingerprint
+                request_fingerprint,
+                issuer
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (organization_id, actor_subject, operation_id, target_id, idempotency_key)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (organization_id, issuer, actor_subject, operation_id, target_id, idempotency_key)
             DO NOTHING
             RETURNING command_id
         """.trimIndent()
@@ -1233,6 +1239,7 @@ class ManufacturingBomRepository(pool: Pool) : BaseRepository(pool, Manufacturin
               AND target_id = $4
               AND idempotency_key = $5
               AND request_fingerprint = $8
+              AND issuer IS NOT DISTINCT FROM $9
         """.trimIndent()
 
         val PRODUCT_VALIDATION_QUERY = """

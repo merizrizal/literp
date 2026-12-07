@@ -1,0 +1,32 @@
+meta {
+  name: WorkOrder-Cancel
+  type: http
+  seq: 63
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/cancel
+  body: json
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: work-order-cancel-sample-0001
+}
+
+body:json {
+  {
+    "reason": "Sample cancellation reason"
+  }
+}
+
+docs {
+  operationId: cancelWorkOrder
+  request: POST /api/v1/manufacturing/work-orders/{workOrderId}/cancel
+  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. Requires Idempotency-Key. No persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

@@ -87,6 +87,8 @@ class OrderScopeHandler(
             ResourceScopeRequirement.POS_TERMINAL_LOCATION,
             ResourceScopeRequirement.POS_SHIFT_TERMINAL_LOCATION,
             ResourceScopeRequirement.POS_RECEIPT_ORDER_LOCATION,
+            ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION,
+            ResourceScopeRequirement.MANUFACTURING_PRODUCTION_RUN_LOCATION,
             ResourceScopeRequirement.NONE -> respondForbidden(context)
         }
     }

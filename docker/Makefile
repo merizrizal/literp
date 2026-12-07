@@ -20,7 +20,7 @@ build-image: check-dir
 
 env-up: check-dir
 	@cd $$DIR; \
-	docker compose up -d
+	docker compose up -d $$CONTAINERS
 
 env-stop: check-dir
 	@cd $$DIR; \

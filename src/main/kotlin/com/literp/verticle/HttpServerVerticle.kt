@@ -35,6 +35,8 @@ import com.literp.service.pos.impl.PosOperationsServiceImpl
 import com.literp.verticle.handler.AuthenticatedActorAdapter
 import com.literp.verticle.handler.LocationHandler
 import com.literp.verticle.handler.ManufacturingBomHandler
+import com.literp.verticle.handler.ManufacturingScopeHandler
+import com.literp.verticle.handler.ManufacturingWorkOrderHandler
 import com.literp.verticle.handler.OpenApiBearerAuthenticationHandler
 import com.literp.verticle.handler.OrderProcessHandler
 import com.literp.verticle.handler.OrderScopeHandler
@@ -85,6 +87,7 @@ class HttpServerVerticle(
     private lateinit var securityHandler: SecurityHandler
     private lateinit var orderScopeHandler: OrderScopeHandler
     private lateinit var posScopeHandler: PosScopeHandler
+    private lateinit var manufacturingScopeHandler: ManufacturingScopeHandler
     private lateinit var actorAdapter: AuthenticatedActorAdapter
 
     private fun <T> requestProxy(context: RoutingContext, type: Class<T>, address: String): T =
@@ -106,7 +109,8 @@ class HttpServerVerticle(
         val location: RouterBuilder,
         val orderProcess: RouterBuilder,
         val pos: RouterBuilder,
-        val manufacturing: RouterBuilder
+        val manufacturing: RouterBuilder,
+        val manufacturingWorkOrder: RouterBuilder
     )
 
     private companion object {
@@ -145,6 +149,7 @@ class HttpServerVerticle(
         actorAdapter = AuthenticatedActorAdapter()
         orderScopeHandler = OrderScopeHandler(OrderScopeRepository(pool), actorAdapter)
         posScopeHandler = PosScopeHandler()
+        manufacturingScopeHandler = ManufacturingScopeHandler()
 
         loadApiContracts(startFuture)
     }
@@ -180,14 +185,19 @@ class HttpServerVerticle(
                     .flatMap { posContract ->
                         OpenAPIContract
                             .rxFrom(vertx, "api_collections/open_api_spec/manufacturing-bom.yaml")
-                            .map { manufacturingContract ->
-                                ApiRouterBuilders(
-                                    product = configureOpenApiSecurity(RouterBuilder.create(vertx, productContract)),
-                                    location = configureOpenApiSecurity(RouterBuilder.create(vertx, locationContract)),
-                                    orderProcess = configureOpenApiSecurity(RouterBuilder.create(vertx, orderProcessContract)),
-                                    pos = configureOpenApiSecurity(RouterBuilder.create(vertx, posContract)),
-                                    manufacturing = configureOpenApiSecurity(RouterBuilder.create(vertx, manufacturingContract))
-                                )
+                            .flatMap { manufacturingContract ->
+                                OpenAPIContract
+                                    .rxFrom(vertx, "api_collections/open_api_spec/manufacturing-work-orders.yaml")
+                                    .map { manufacturingWorkOrderContract ->
+                                        ApiRouterBuilders(
+                                            product = configureOpenApiSecurity(RouterBuilder.create(vertx, productContract)),
+                                            location = configureOpenApiSecurity(RouterBuilder.create(vertx, locationContract)),
+                                            orderProcess = configureOpenApiSecurity(RouterBuilder.create(vertx, orderProcessContract)),
+                                            pos = configureOpenApiSecurity(RouterBuilder.create(vertx, posContract)),
+                                            manufacturing = configureOpenApiSecurity(RouterBuilder.create(vertx, manufacturingContract)),
+                                            manufacturingWorkOrder = configureOpenApiSecurity(RouterBuilder.create(vertx, manufacturingWorkOrderContract))
+                                        )
+                                    }
                             }
                     }
             }
@@ -195,19 +205,21 @@ class HttpServerVerticle(
                 override fun onSuccess(routers: ApiRouterBuilders) {
                     logger.info("Deployed OpenAPI Contracts")
 
-                    val (productRouterBuilder, locationRouterBuilder, orderProcessRouterBuilder, posRouterBuilder, manufacturingRouterBuilder) = routers
+                    val (productRouterBuilder, locationRouterBuilder, orderProcessRouterBuilder, posRouterBuilder, manufacturingRouterBuilder, manufacturingWorkOrderRouterBuilder) = routers
 
                     registerProductCatalogHandlers(productRouterBuilder)
                     registerLocationHandlers(locationRouterBuilder)
                     registerOrderProcessHandlers(orderProcessRouterBuilder)
                     registerPosOperationsHandlers(posRouterBuilder)
                     registerManufacturingBomHandlers(manufacturingRouterBuilder)
+                    registerManufacturingWorkOrderHandlers(manufacturingWorkOrderRouterBuilder)
 
                     val productRouter = productRouterBuilder.createRouter()
                     val locationRouter = locationRouterBuilder.createRouter()
                     val orderProcessRouter = orderProcessRouterBuilder.createRouter()
                     val posRouter = posRouterBuilder.createRouter()
                     val manufacturingRouter = manufacturingRouterBuilder.createRouter()
+                    val manufacturingWorkOrderRouter = manufacturingWorkOrderRouterBuilder.createRouter()
 
                     val router = Router.router(vertx).apply {
                         route().handler(HSTSHandler.create())
@@ -233,6 +245,7 @@ class HttpServerVerticle(
                         route("/api/v1/*").subRouter(orderProcessRouter)
                         route("/api/v1/*").subRouter(posRouter)
                         route("/api/v1/*").subRouter(manufacturingRouter)
+                        route("/api/v1/*").subRouter(manufacturingWorkOrderRouter)
                         route().handler { context -> context.fail(404) }
                     }
 
@@ -458,6 +471,49 @@ class HttpServerVerticle(
         routerBuilder.getRoute("removeBillOfMaterialLine")
             .addHandler(securityHandler.authorizeOperation("removeBillOfMaterialLine"))
             .addHandler { manufacturingBomHandler(it).removeBillOfMaterialLine(it) }
+    }
+
+    private fun registerManufacturingWorkOrderHandlers(routerBuilder: RouterBuilder) {
+        routerBuilder.getRoute("listWorkOrders")
+            .addHandler(securityHandler.authorizeOperation("listWorkOrders"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().listWorkOrders(it) }
+        routerBuilder.getRoute("planWorkOrder")
+            .addHandler(securityHandler.authorizeOperation("planWorkOrder"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().planWorkOrder(it) }
+        routerBuilder.getRoute("getWorkOrder")
+            .addHandler(securityHandler.authorizeOperation("getWorkOrder"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().getWorkOrder(it) }
+        routerBuilder.getRoute("startWorkOrder")
+            .addHandler(securityHandler.authorizeOperation("startWorkOrder"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().startWorkOrder(it) }
+        routerBuilder.getRoute("completeWorkOrder")
+            .addHandler(securityHandler.authorizeOperation("completeWorkOrder"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().completeWorkOrder(it) }
+        routerBuilder.getRoute("cancelWorkOrder")
+            .addHandler(securityHandler.authorizeOperation("cancelWorkOrder"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().cancelWorkOrder(it) }
+        routerBuilder.getRoute("listProductionRuns")
+            .addHandler(securityHandler.authorizeOperation("listProductionRuns"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().listProductionRuns(it) }
+        routerBuilder.getRoute("getProductionRun")
+            .addHandler(securityHandler.authorizeOperation("getProductionRun"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().getProductionRun(it) }
+        routerBuilder.getRoute("startProductionRun")
+            .addHandler(securityHandler.authorizeOperation("startProductionRun"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().startProductionRun(it) }
+        routerBuilder.getRoute("completeProductionRun")
+            .addHandler(securityHandler.authorizeOperation("completeProductionRun"))
+            .addHandler(manufacturingScopeHandler::authorize)
+            .addHandler { ManufacturingWorkOrderHandler().completeProductionRun(it) }
     }
 
     private fun getIndex(context: RoutingContext) {

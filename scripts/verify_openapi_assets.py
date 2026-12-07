@@ -24,6 +24,7 @@ OPENAPI_BUNDLE_NAMES: Final[tuple[str, ...]] = (
     "order-process",
     "pos-operations",
     "manufacturing-bom",
+    "manufacturing-work-orders",
 )
 
 

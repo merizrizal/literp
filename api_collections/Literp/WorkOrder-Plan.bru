@@ -1,0 +1,37 @@
+meta {
+  name: WorkOrder-Plan
+  type: http
+  seq: 59
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders
+  body: json
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: work-order-plan-sample-0001
+}
+
+body:json {
+  {
+    "bomId": "{{bomId}}",
+    "locationId": "{{locationId}}",
+    "plannedQuantity": "10.000",
+    "plannedStart": "2027-01-15T08:00:00Z",
+    "plannedEnd": "2027-01-16T08:00:00Z",
+    "notes": "Sample planning note"
+  }
+}
+
+docs {
+  operationId: planWorkOrder
+  request: POST /api/v1/manufacturing/work-orders
+  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, and authorized-location checks. Requires Idempotency-Key. No persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

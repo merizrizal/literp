@@ -1,0 +1,25 @@
+meta {
+  name: ProductionRun-Start
+  type: http
+  seq: 66
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/runs
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: production-run-start-sample-0001
+}
+
+docs {
+  operationId: startProductionRun
+  request: POST /api/v1/manufacturing/work-orders/{workOrderId}/runs
+  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, human-operator eligibility, and location-grant checks. Requires Idempotency-Key. No persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

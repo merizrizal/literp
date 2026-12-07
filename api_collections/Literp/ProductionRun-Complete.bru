@@ -1,0 +1,33 @@
+meta {
+  name: ProductionRun-Complete
+  type: http
+  seq: 67
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/runs/{{runId}}/complete
+  body: json
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: production-run-complete-sample-0001
+}
+
+body:json {
+  {
+    "outputQuantity": "8.000",
+    "scrapQuantity": "2.000"
+  }
+}
+
+docs {
+  operationId: completeProductionRun
+  request: POST /api/v1/manufacturing/work-orders/{workOrderId}/runs/{runId}/complete
+  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, human-operator eligibility, and location-grant checks. Requires Idempotency-Key. No persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

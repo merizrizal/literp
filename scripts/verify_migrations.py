@@ -165,8 +165,10 @@ POS_RECEIPT_REFUND_TRIGGERS: Final[frozenset[str]] = frozenset(
 )
 
 
-MANUFACTURING_COMMAND_LEDGER_COLUMNS: Final[frozenset[str]] = POS_COMMAND_LEDGER_COLUMNS
-MANUFACTURING_COMMAND_LEDGER_CONSTRAINT: Final[str] = "uq_manufacturing_command_ledger_scope_key"
+MANUFACTURING_COMMAND_LEDGER_COLUMNS: Final[frozenset[str]] = POS_COMMAND_LEDGER_COLUMNS | frozenset(
+    {"issuer"}
+)
+MANUFACTURING_COMMAND_LEDGER_CONSTRAINT: Final[str] = "uq_manufacturing_command_ledger_issuer_scope"
 MANUFACTURING_COMMAND_LEDGER_INDEX: Final[str] = (
     "idx_manufacturing_command_ledger_operation_target_created"
 )
@@ -188,6 +190,97 @@ BOM_EVENT_TRIGGERS: Final[frozenset[str]] = frozenset(
         "trg_bill_of_material_event_no_truncate",
     }
 )
+EXECUTION_TABLE_COLUMNS: Final[dict[str, frozenset[str]]] = {
+    "work_order": frozenset(
+        {
+            "api_contract_version",
+            "planned_by_subject",
+            "planned_by_issuer",
+            "started_by_subject",
+            "started_by_issuer",
+            "completed_by_subject",
+            "completed_by_issuer",
+            "cancelled_by_subject",
+            "cancelled_by_issuer",
+            "cancellation_reason",
+            "cancelled_at",
+            "execution_snapshot",
+        }
+    ),
+    "production_run": frozenset(
+        {
+            "api_contract_version",
+            "started_at",
+            "completed_at",
+            "started_by_subject",
+            "started_by_issuer",
+            "completed_by_subject",
+            "completed_by_issuer",
+        }
+    ),
+    "work_order_event": frozenset(
+        {
+            "event_id",
+            "work_order_id",
+            "event_type",
+            "from_status",
+            "to_status",
+            "organization_id",
+            "actor_subject",
+            "actor_issuer",
+            "command_id",
+            "cancellation_reason",
+            "created_at",
+        }
+    ),
+    "production_run_event": frozenset(
+        {
+            "event_id",
+            "run_id",
+            "event_type",
+            "from_status",
+            "to_status",
+            "organization_id",
+            "actor_subject",
+            "actor_issuer",
+            "command_id",
+            "cancellation_reason",
+            "created_at",
+        }
+    ),
+}
+EXECUTION_CHECK_CONSTRAINTS: Final[dict[str, str]] = {
+    "ck_work_order_planned_quantity_positive": "work_order",
+    "ck_work_order_actual_quantity_nonnegative": "work_order",
+    "ck_work_order_planned_time_order": "work_order",
+    "ck_work_order_actual_time_order": "work_order",
+    "ck_production_run_output_nonnegative": "production_run",
+    "ck_production_run_scrap_nonnegative": "production_run",
+    "ck_production_run_api_positive_total": "production_run",
+}
+EXECUTION_INDEXES: Final[frozenset[str]] = frozenset(
+    {
+        "uq_production_run_one_open_per_work_order",
+        "idx_production_run_work_order_date_run",
+        "idx_work_order_event_work_order_created",
+        "idx_production_run_event_run_created",
+    }
+)
+EXECUTION_EVENT_TRIGGERS: Final[dict[str, frozenset[str]]] = {
+    "work_order_event": frozenset(
+        {
+            "trg_work_order_event_immutable",
+            "trg_work_order_event_no_truncate",
+        }
+    ),
+    "production_run_event": frozenset(
+        {
+            "trg_production_run_event_immutable",
+            "trg_production_run_event_no_truncate",
+        }
+    ),
+}
+WORK_ORDER_NUMBER_SEQUENCE: Final[str] = "work_order_number_seq"
 
 
 class MigrationVerificationError(Exception):
@@ -856,6 +949,92 @@ def verify_bill_of_material_invariants(cursor) -> None:
         raise MigrationVerificationError("Expected at least four bom_line seed rows")
 
 
+def verify_manufacturing_execution_persistence(cursor) -> None:
+    cursor.execute(
+        """
+        SELECT table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = ANY(%s)
+        """,
+        (list(EXECUTION_TABLE_COLUMNS),),
+    )
+    columns_by_table: dict[str, set[str]] = {table: set() for table in EXECUTION_TABLE_COLUMNS}
+    for table_name, column_name in cursor.fetchall():
+        columns_by_table[table_name].add(column_name)
+    for table_name, expected_columns in EXECUTION_TABLE_COLUMNS.items():
+        missing_columns = expected_columns - columns_by_table[table_name]
+        if missing_columns:
+            raise MigrationVerificationError(
+                f"{table_name} is missing execution columns: "
+                + ", ".join(sorted(missing_columns))
+            )
+
+    cursor.execute(
+        """
+        SELECT table_entry.relname, constraint_entry.conname, constraint_entry.contype
+        FROM pg_constraint constraint_entry
+        JOIN pg_class table_entry ON table_entry.oid = constraint_entry.conrelid
+        JOIN pg_namespace schema_entry ON schema_entry.oid = table_entry.relnamespace
+        WHERE schema_entry.nspname = 'public'
+        """
+    )
+    constraints = {(table, name): kind for table, name, kind in cursor.fetchall()}
+    for constraint_name, table_name in EXECUTION_CHECK_CONSTRAINTS.items():
+        if constraints.get((table_name, constraint_name)) != "c":
+            raise MigrationVerificationError(
+                f"Missing execution check constraint on {table_name}: {constraint_name}"
+            )
+
+    cursor.execute(
+        """
+        SELECT indexname, indexdef
+        FROM pg_indexes
+        WHERE schemaname = 'public' AND indexname = ANY(%s)
+        """,
+        (sorted(EXECUTION_INDEXES),),
+    )
+    index_definitions = {name: definition for name, definition in cursor.fetchall()}
+    missing_indexes = EXECUTION_INDEXES - set(index_definitions)
+    if missing_indexes:
+        raise MigrationVerificationError(
+            "Missing execution indexes: " + ", ".join(sorted(missing_indexes))
+        )
+    open_run_index = index_definitions["uq_production_run_one_open_per_work_order"]
+    if "UNIQUE INDEX" not in open_run_index or "status = 'IN_PROGRESS'" not in open_run_index:
+        raise MigrationVerificationError(
+            "uq_production_run_one_open_per_work_order must be a unique partial index on IN_PROGRESS"
+        )
+
+    cursor.execute(
+        "SELECT 1 FROM pg_class WHERE relkind = 'S' AND relname = %s",
+        (WORK_ORDER_NUMBER_SEQUENCE,),
+    )
+    if cursor.fetchone() is None:
+        raise MigrationVerificationError(
+            f"Missing sequence: {WORK_ORDER_NUMBER_SEQUENCE}"
+        )
+
+    cursor.execute(
+        """
+        SELECT table_entry.relname, trigger_entry.tgname
+        FROM pg_trigger trigger_entry
+        JOIN pg_class table_entry ON table_entry.oid = trigger_entry.tgrelid
+        JOIN pg_namespace schema_entry ON schema_entry.oid = table_entry.relnamespace
+        WHERE schema_entry.nspname = 'public' AND NOT trigger_entry.tgisinternal
+        """
+    )
+    triggers_by_table: dict[str, set[str]] = {}
+    for table_name, trigger_name in cursor.fetchall():
+        triggers_by_table.setdefault(table_name, set()).add(trigger_name)
+    for table_name, expected_triggers in EXECUTION_EVENT_TRIGGERS.items():
+        missing_triggers = expected_triggers - triggers_by_table.get(table_name, set())
+        if missing_triggers:
+            raise MigrationVerificationError(
+                f"{table_name} is missing append-only triggers: "
+                + ", ".join(sorted(missing_triggers))
+            )
+
+
 def verify_database(db_url: str, expected_head: str) -> None:
     print(
         "Verifying Alembic head, seed data, POS ledger/schema invariants, receipt/refund foundation, and bill-of-material invariants..."
@@ -891,6 +1070,8 @@ def verify_database(db_url: str, expected_head: str) -> None:
         verify_pos_receipt_refund_foundation(cursor)
         verify_bill_of_material_invariants(cursor)
         print("Bill-of-material invariants verified")
+        verify_manufacturing_execution_persistence(cursor)
+        print("Manufacturing execution persistence verified")
 
     print(f"Alembic head verified: {expected_head}")
     for table_name, minimum_count in SEED_MINIMUMS.items():

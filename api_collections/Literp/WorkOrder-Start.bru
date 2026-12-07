@@ -1,0 +1,25 @@
+meta {
+  name: WorkOrder-Start
+  type: http
+  seq: 61
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/start
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: work-order-start-sample-0001
+}
+
+docs {
+  operationId: startWorkOrder
+  request: POST /api/v1/manufacturing/work-orders/{workOrderId}/start
+  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. Requires Idempotency-Key. No persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

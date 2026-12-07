@@ -1,0 +1,21 @@
+meta {
+  name: WorkOrder-Get
+  type: http
+  seq: 60
+}
+
+get {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}
+  auth: inherit
+}
+
+docs {
+  operationId: getWorkOrder
+  request: GET /api/v1/manufacturing/work-orders/{workOrderId}
+  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. No persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

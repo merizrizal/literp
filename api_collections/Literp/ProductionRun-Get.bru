@@ -1,0 +1,21 @@
+meta {
+  name: ProductionRun-Get
+  type: http
+  seq: 65
+}
+
+get {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/runs/{{runId}}
+  auth: inherit
+}
+
+docs {
+  operationId: getProductionRun
+  request: GET /api/v1/manufacturing/work-orders/{workOrderId}/runs/{runId}
+  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. No persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

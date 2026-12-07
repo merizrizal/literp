@@ -81,10 +81,20 @@ class SecurityPolicyTest {
             "deprecateBillOfMaterial" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
             "addBillOfMaterialLine" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
             "updateBillOfMaterialLine" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
-            "removeBillOfMaterialLine" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE)
+            "removeBillOfMaterialLine" to ("manufacturing.bom.write" to ResourceScopeRequirement.NONE),
+            "listWorkOrders" to ("manufacturing.work-order.read" to ResourceScopeRequirement.AUTHORIZED_LOCATION_SET),
+            "planWorkOrder" to ("manufacturing.work-order.plan" to ResourceScopeRequirement.AUTHORIZED_LOCATION),
+            "getWorkOrder" to ("manufacturing.work-order.read" to ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION),
+            "startWorkOrder" to ("manufacturing.work-order.start" to ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION),
+            "completeWorkOrder" to ("manufacturing.work-order.complete" to ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION),
+            "cancelWorkOrder" to ("manufacturing.work-order.cancel" to ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION),
+            "listProductionRuns" to ("manufacturing.production-run.read" to ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION),
+            "getProductionRun" to ("manufacturing.production-run.read" to ResourceScopeRequirement.MANUFACTURING_PRODUCTION_RUN_LOCATION),
+            "startProductionRun" to ("manufacturing.production-run.start" to ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION),
+            "completeProductionRun" to ("manufacturing.production-run.complete" to ResourceScopeRequirement.MANUFACTURING_PRODUCTION_RUN_LOCATION)
         )
 
-        assertEquals(52, expected.size)
+        assertEquals(62, expected.size)
         assertEquals(expected.keys, ExplicitSecurityPolicy.businessOperationIds)
         val humanOnlyOperations = setOf(
             "openPosShift",
@@ -99,27 +109,30 @@ class SecurityPolicyTest {
             "updateBillOfMaterialLine",
             "removeBillOfMaterialLine"
         )
+        val operatorOnlyOperations = setOf("startProductionRun", "completeProductionRun")
 
         expected.forEach { (operationId, expectedRule) ->
             val decision = ExplicitSecurityPolicy("organization-1").require(
-                principal.copy(capabilities = setOf(expectedRule.first)),
+                principal.copy(
+                    capabilities = setOf(expectedRule.first),
+                    operator = operationId in operatorOnlyOperations
+                ),
                 operationId
             )
+            val expectedEligibility = when (operationId) {
+                in operatorOnlyOperations -> PrincipalEligibility.HUMAN_OPERATOR
+                in humanOnlyOperations -> PrincipalEligibility.HUMAN
+                else -> PrincipalEligibility.AUTHENTICATED
+            }
             if (expectedRule.second == ResourceScopeRequirement.NONE) {
                 val allowed = assertAllowed(decision, operationId)
                 assertEquals(expectedRule.first, allowed.capability)
-                assertEquals(
-                    if (operationId in humanOnlyOperations) PrincipalEligibility.HUMAN else PrincipalEligibility.AUTHENTICATED,
-                    allowed.principalEligibility
-                )
+                assertEquals(expectedEligibility, allowed.principalEligibility)
             } else {
                 val required = assertRequiresResourceScope(decision, operationId)
                 assertEquals(expectedRule.first, required.capability)
                 assertEquals(expectedRule.second, required.resourceScope)
-                assertEquals(
-                    if (operationId in humanOnlyOperations) PrincipalEligibility.HUMAN else PrincipalEligibility.AUTHENTICATED,
-                    required.principalEligibility
-                )
+                assertEquals(expectedEligibility, required.principalEligibility)
             }
         }
     }
@@ -192,6 +205,42 @@ class SecurityPolicyTest {
         )
         listOf("listBillsOfMaterial", "getBillOfMaterial").forEach { operationId ->
             assertAllowed(policy.require(serviceReader, operationId), operationId)
+        }
+    }
+
+    @Test
+    fun operatorOnlyRunOperationsRejectServicePrincipalsAndNonOperatorHumans() {
+        val policy = ExplicitSecurityPolicy("organization-1")
+        val runCapabilities = setOf(
+            "manufacturing.production-run.start",
+            "manufacturing.production-run.complete"
+        )
+        val servicePrincipal = principal.copy(
+            capabilities = runCapabilities,
+            principalKind = PrincipalKind.SERVICE,
+            operator = false
+        )
+        val nonOperatorHuman = principal.copy(
+            capabilities = runCapabilities,
+            principalKind = PrincipalKind.HUMAN,
+            operator = false
+        )
+
+        listOf("startProductionRun", "completeProductionRun").forEach { operationId ->
+            assertDenied(
+                policy.require(servicePrincipal, operationId),
+                operationId,
+                AuthorizationDenyReason.PRINCIPAL_NOT_ELIGIBLE
+            )
+            assertDenied(
+                policy.require(nonOperatorHuman, operationId),
+                operationId,
+                AuthorizationDenyReason.PRINCIPAL_NOT_ELIGIBLE
+            )
+            assertRequiresResourceScope(
+                policy.require(nonOperatorHuman.copy(operator = true), operationId),
+                operationId
+            )
         }
     }
 
