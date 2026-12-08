@@ -9,8 +9,11 @@ info:
     in SQL to the caller's authorized production locations, and a missing or out-of-scope resource
     returns 404. In Task 05.5 Chunk 4 planWorkOrder is implemented: after the same checks it creates one
     PLANNED work order from an ACTIVE bill of material, with one event and one command-ledger row, and returns 201.
-    The other five write operations remain placeholders: they return 501 NOT_IMPLEMENTED only
-    after those checks, persist nothing, reserve no command key, and return no success response.
+    In Task 05.5 Chunk 5 startWorkOrder and cancelWorkOrder are implemented. In Task 05.5 Chunk 6
+    startProductionRun is implemented: after the same checks and human-operator eligibility it opens the one
+    IN_PROGRESS run of an IN_PROGRESS work order, with one STARTED run event and one command-ledger row, and returns 201.
+    The other two write operations (completeWorkOrder and completeProductionRun) remain placeholders: they return
+    501 NOT_IMPLEMENTED only after those checks, persist nothing, reserve no command key, and return no success response.
   version: 0.0.1
 
 servers:
@@ -235,7 +238,7 @@ paths:
     post:
       tags: [Manufacturing Production Run]
       summary: Start a production run
-      description: Placeholder. Restricted to human principals with operator status. Requires Idempotency-Key and accepts only an empty command body. Returns 501 NOT_IMPLEMENTED after authentication, capability, eligibility, and location-grant checks. No run is created.
+      description: Restricted to human principals with operator status. Requires Idempotency-Key and accepts only an empty command body. Starts the one execution run of an IN_PROGRESS work order. The run starts IN_PROGRESS with zero output and scrap and records the trusted starter's subject and issuer; the work order itself is unchanged. A PLANNED, COMPLETED, CANCELLED, or legacy work order, a second open run, an unusable pinned snapshot, and an inactive or wrong-type product or location return 409. A work order outside the caller's locations returns 404. The same key with the same request replays the saved 201 body. Writes one production run, one STARTED run event and one command-ledger row; no stock, reservation, or payment row is written.
       operationId: startProductionRun
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -246,14 +249,18 @@ paths:
             schema:
               $ref: '#/components/schemas/EmptyCommandRequest'
       responses:
+        '201':
+          $ref: '#/components/responses/ProductionRunCreated'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
 
   /manufacturing/work-orders/{workOrderId}/runs/{runId}:
     parameters:
@@ -716,6 +723,13 @@ components:
 
     ProductionRunOk:
       description: One production run of an authorized work order.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProductionRunResponse'
+
+    ProductionRunCreated:
+      description: One newly started production run. A replayed command returns the saved body of its first response.
       content:
         application/json:
           schema:

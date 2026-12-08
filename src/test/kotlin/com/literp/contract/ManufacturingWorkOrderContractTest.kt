@@ -175,7 +175,7 @@ class ManufacturingWorkOrderContractTest {
             BrunoRequest("WorkOrder-Cancel.bru", "cancelWorkOrder", "POST", "$WORK_ORDER/cancel".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/cancel", Availability.COMMAND, "200"),
             BrunoRequest("ProductionRun-List.bru", "listProductionRuns", "GET", "$WORK_ORDER/runs".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/runs", Availability.READ),
             BrunoRequest("ProductionRun-Get.bru", "getProductionRun", "GET", RUN.replace("{workOrderId}", "{{workOrderId}}").replace("{runId}", "{{runId}}"), RUN, Availability.READ),
-            BrunoRequest("ProductionRun-Start.bru", "startProductionRun", "POST", "$WORK_ORDER/runs".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/runs", Availability.PLACEHOLDER),
+            BrunoRequest("ProductionRun-Start.bru", "startProductionRun", "POST", "$WORK_ORDER/runs".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/runs", Availability.COMMAND),
             BrunoRequest("ProductionRun-Complete.bru", "completeProductionRun", "POST", "$RUN/complete".replace("{workOrderId}", "{{workOrderId}}").replace("{runId}", "{{runId}}"), "$RUN/complete", Availability.PLACEHOLDER)
         )
     }

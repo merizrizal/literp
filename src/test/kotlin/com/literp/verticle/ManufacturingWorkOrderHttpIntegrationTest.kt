@@ -22,9 +22,10 @@ import kotlin.test.assertTrue
 import io.vertx.rxjava3.core.Vertx as RxVertx
 
 /**
- * Task 05.5 HTTP coverage. planWorkOrder (Chunk 4), startWorkOrder and cancelWorkOrder (Chunk 5) are the
- * implemented commands. The other three writes stay placeholders (501 after authentication, capability,
- * eligibility and grant checks). The four reads run through the production router and service proxy.
+ * Task 05.5 HTTP coverage. planWorkOrder (Chunk 4), startWorkOrder and cancelWorkOrder (Chunk 5), and
+ * startProductionRun (Chunk 6) are the implemented commands. The other two writes, completeWorkOrder and
+ * completeProductionRun, stay placeholders (501 after authentication, capability, eligibility and grant checks).
+ * The four reads run through the production router and service proxy.
  * Database-backed read tests need the confirmed literp_task055_<UTC14> database in both
  * LITERP_TEST_PG_DATABASE and LITERP_PG_DATABASE (G3-B/G3-C). Without it they skip with a reason.
  */
@@ -121,7 +122,7 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
-    fun runCommandPlaceholdersRequireAHumanOperatorPrincipal() {
+    fun runCommandsRequireAHumanOperatorPrincipal() {
         endpoints().filter { it.operatorOnly }.forEach { endpoint ->
             val serviceOperator = securityFixture.authorization(
                 capabilities = setOf(endpoint.capability),
@@ -146,9 +147,10 @@ class ManufacturingWorkOrderHttpIntegrationTest {
                     HttpTestSupport.assertErrorEnvelope(requireNotNull(response.json), 403, ErrorCodes.FORBIDDEN)
                 }
 
-            val operatorResponse = http.request(endpoint.method, endpoint.path, endpoint.body, endpoint.headers(authorized(endpoint)))
-            assertNotImplemented(endpoint, operatorResponse)
         }
+        // startProductionRun is implemented and has its own tests below. Only the completion placeholder remains here.
+        val complete = endpoints().first { it.operationId == "completeProductionRun" }
+        assertNotImplemented(complete, http.request(complete.method, complete.path, complete.body, complete.headers(authorized(complete))))
     }
 
     @Test
@@ -459,6 +461,112 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         HttpTestSupport.assertErrorEnvelope(requireNotNull(longReason.json), 400, ErrorCodes.VALIDATION_ERROR)
     }
 
+    @Test
+    fun startProductionRunThroughTheRouterReplaysAndRefusesASecondOpenRun() {
+        val fixtures = readFixtures()
+        val planned = http.request(
+            "POST",
+            WORK_ORDERS,
+            planRequestBody(fixtures.seed.bomId, fixtures.seed.locationId),
+            planAuth(setOf(fixtures.seed.locationId)) + (IDEMPOTENCY_KEY_HEADER to "run-plan-${UUID.randomUUID()}")
+        )
+        assertEquals(201, planned.status, planned.rawBody)
+        val path = "$WORK_ORDERS/${requireNotNull(planned.json).getJsonObject("data").getString("workOrderId")}"
+
+        val started = http.request(
+            "POST",
+            "$path/start",
+            null,
+            commandAuth(START_CAPABILITY, fixtures.seed.locationId) + (IDEMPOTENCY_KEY_HEADER to "run-start-${UUID.randomUUID()}")
+        )
+        assertEquals(200, started.status, started.rawBody)
+        val actualStart = requireNotNull(started.json).getJsonObject("data").getString("actualStart")
+
+        val runKey = "run-http-${UUID.randomUUID()}"
+        val runHeaders = runAuth(fixtures.seed.locationId) + (IDEMPOTENCY_KEY_HEADER to runKey)
+        val run = http.request("POST", "$path/runs", null, runHeaders)
+        assertEquals(201, run.status, run.rawBody)
+        val runData = requireNotNull(run.json).getJsonObject("data")
+        assertEquals("IN_PROGRESS", runData.getString("status"))
+        assertEquals("API", runData.getString("recordOrigin"))
+        assertNull(runData.getValue("operatorId"))
+        assertDecimal("0.000", runData.number("outputQuantity"))
+        assertDecimal("0.000", runData.number("scrapQuantity"))
+        assertNull(runData.getValue("yieldPercentage"))
+
+        // A replay carries the current request ID and returns the saved run.
+        val replayRequestId = UUID.randomUUID().toString()
+        val replay = http.request("POST", "$path/runs", null, runHeaders + ("X-Request-ID" to replayRequestId))
+        assertEquals(201, replay.status, replay.rawBody)
+        assertEquals(runData.getString("runId"), requireNotNull(replay.json).getJsonObject("data").getString("runId"))
+        assertEquals(replayRequestId, replay.header("X-Request-ID"))
+
+        // A new key while the run is open is refused: one open run maximum.
+        val second = http.request(
+            "POST",
+            "$path/runs",
+            null,
+            runAuth(fixtures.seed.locationId) + (IDEMPOTENCY_KEY_HEADER to "run-second-${UUID.randomUUID()}")
+        )
+        assertEquals(409, second.status, second.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(second.json), 409, ErrorCodes.CONFLICT)
+
+        // Cancellation is refused once a run exists, and the parent keeps its state and actual start.
+        val cancel = http.request(
+            "POST",
+            "$path/cancel",
+            JsonObject().put("reason", "Run is open"),
+            commandAuth(CANCEL_CAPABILITY, fixtures.seed.locationId) + (IDEMPOTENCY_KEY_HEADER to "run-cancel-${UUID.randomUUID()}")
+        )
+        assertEquals(409, cancel.status, cancel.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(cancel.json), 409, ErrorCodes.CONFLICT)
+
+        val parent = requireNotNull(http.request("GET", path, null, readerAuth(setOf(fixtures.seed.locationId))).json)
+            .getJsonObject("data")
+        assertEquals("IN_PROGRESS", parent.getString("status"))
+        assertEquals(actualStart, parent.getString("actualStart"))
+    }
+
+    @Test
+    fun startProductionRunOutsideTheGrantIsNotFoundAndBodyFieldsAreRefused() {
+        val fixtures = readFixtures()
+        val planned = http.request(
+            "POST",
+            WORK_ORDERS,
+            planRequestBody(fixtures.seed.bomId, fixtures.seed.locationId),
+            planAuth(setOf(fixtures.seed.locationId)) + (IDEMPOTENCY_KEY_HEADER to "run-scope-plan-${UUID.randomUUID()}")
+        )
+        assertEquals(201, planned.status, planned.rawBody)
+        val workOrderId = requireNotNull(planned.json).getJsonObject("data").getString("workOrderId")
+        val path = "$WORK_ORDERS/$workOrderId"
+
+        val outside = http.request(
+            "POST",
+            "$path/runs",
+            null,
+            runAuth(fixtures.seed.otherLocationId) + (IDEMPOTENCY_KEY_HEADER to "run-outside-${UUID.randomUUID()}")
+        )
+        assertEquals(404, outside.status, outside.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(outside.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+        assertFalse(outside.rawBody.contains(workOrderId), "Not-found must not echo the identifier")
+
+        val withFields = http.request(
+            "POST",
+            "$path/runs",
+            JsonObject().put("operatorId", "someone-else"),
+            runAuth(fixtures.seed.locationId) + (IDEMPOTENCY_KEY_HEADER to "run-fields-${UUID.randomUUID()}")
+        )
+        assertEquals(400, withFields.status, withFields.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(withFields.json), 400, ErrorCodes.VALIDATION_ERROR)
+    }
+
+    private fun runAuth(locationId: String): Map<String, String> = securityFixture.authorization(
+        capabilities = setOf(RUN_START_CAPABILITY),
+        locationIds = setOf(locationId),
+        operator = true,
+        principalKind = "human"
+    )
+
     private fun commandAuth(capability: String, locationId: String): Map<String, String> = securityFixture.authorization(
         capabilities = setOf(capability),
         locationIds = setOf(locationId),
@@ -544,7 +652,10 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         .put("plannedStart", "2027-02-01T08:00:00Z")
         .put("plannedEnd", "2027-02-02T08:00:00Z")
 
-    /** Six write operations. planWorkOrder is implemented (Chunk 4); the other five placeholders are the only 501 contract. */
+    /**
+     * Six write operations. planWorkOrder, startWorkOrder, cancelWorkOrder and startProductionRun are implemented;
+     * completeWorkOrder and completeProductionRun are the only 501 placeholders.
+     */
     private fun endpoints(): List<Endpoint> {
         val workOrderId = UUID.randomUUID().toString()
         val runId = UUID.randomUUID().toString()
@@ -611,6 +722,7 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         const val PLAN_CAPABILITY = "manufacturing.work-order.plan"
         const val START_CAPABILITY = "manufacturing.work-order.start"
         const val CANCEL_CAPABILITY = "manufacturing.work-order.cancel"
-        val IMPLEMENTED_COMMANDS = setOf("planWorkOrder", "startWorkOrder", "cancelWorkOrder")
+        const val RUN_START_CAPABILITY = "manufacturing.production-run.start"
+        val IMPLEMENTED_COMMANDS = setOf("planWorkOrder", "startWorkOrder", "cancelWorkOrder", "startProductionRun")
     }
 }

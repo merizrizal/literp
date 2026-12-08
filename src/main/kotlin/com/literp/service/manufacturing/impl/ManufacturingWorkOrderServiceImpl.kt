@@ -106,9 +106,17 @@ class ManufacturingWorkOrderServiceImpl(
         workOrderId: String,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: JsonArray
-    ): Future<JsonObject> = repository.startProductionRun(workOrderId, idempotencyKey, actorSubject, organizationId, authorizedLocationIds.toScopeSet())
+    ): Future<JsonObject> = repository.startProductionRun(
+        workOrderId,
+        idempotencyKey,
+        actorSubject,
+        actorIssuer,
+        organizationId,
+        authorizedLocationIds.toScopeSet()
+    )
         .mapWorkOrderFailures()
         .toVertxFuture()
 

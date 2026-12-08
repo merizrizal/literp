@@ -31,10 +31,10 @@ class ManufacturingWorkOrderForbidden(message: String) : RuntimeException(messag
 class ManufacturingWorkOrderConflict(message: String) : IllegalStateException(message)
 
 /**
- * Task 05.5 Chunk 5 repository. The four reads are scoped in SQL by the work-order location.
- * `planWorkOrder`, `startWorkOrder`, and `cancelWorkOrder` are implemented here; the other three commands
- * are explicit failures and never report success. Client values are bound as parameters; sort columns come
- * only from allowlist constants.
+ * Task 05.5 Chunk 6 repository. The four reads are scoped in SQL by the work-order location.
+ * `planWorkOrder`, `startWorkOrder`, `cancelWorkOrder`, and `startProductionRun` are implemented here; the other
+ * two commands (`completeWorkOrder` and `completeProductionRun`) are explicit failures and never report success.
+ * Client values are bound as parameters; sort columns come only from allowlist constants.
  */
 class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, ManufacturingWorkOrderRepository::class.java) {
 
@@ -915,13 +915,140 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
     private fun pinnedDecimal(value: String?): BigDecimal =
         runCatching { BigDecimal(value) }.getOrElse { throw ManufacturingWorkOrderConflict(PINNED_DEFINITION_MESSAGE) }
 
+    /**
+     * Starts the one execution run of an IN_PROGRESS work order. Lock order (G6-D option B): the scoped work-order
+     * row, then the command claim, then the graph advisory lock, then, for a new key only, the finished-product row
+     * and the location row. Run start reads no bill-of-material definition and writes no work-order column. A saved
+     * response replays without a write. The run, its STARTED event and the command response commit together. A second
+     * open run is refused by an explicit count under the work-order lock and by the partial unique index as a backstop.
+     * The run starts with zero output and scrap, and the starter is the trusted principal, never a body field.
+     */
     fun startProductionRun(
         workOrderId: String,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: Set<String>
-    ): Single<JsonObject> = notImplemented("startProductionRun")
+    ): Single<JsonObject> = Single.defer {
+        val normalizedWorkOrderId = requiredUuid(workOrderId, "workOrderId").lowercase()
+        val normalizedKey = requiredIdempotencyKey(idempotencyKey)
+        val subject = requiredTrustedValue(actorSubject, "actorSubject")
+        val issuer = requiredTrustedValue(actorIssuer, "actorIssuer")
+        val organization = requiredTrustedValue(organizationId, "organizationId")
+        requireGrants(authorizedLocationIds)
+        val fingerprint = commandFingerprint(START_RUN_OPERATION_ID, "")
+
+        inTransaction { connection ->
+            lockScopedWorkOrder(connection, normalizedWorkOrderId, authorizedLocationIds)
+                .flatMap { workOrder ->
+                    claimCommand(
+                        connection, organization, subject, issuer, START_RUN_OPERATION_ID, normalizedWorkOrderId,
+                        normalizedKey, fingerprint
+                    ).flatMap { command ->
+                        val storedResponse = command.responsePayload
+                        if (storedResponse != null) {
+                            Single.just(storedResponse)
+                        } else {
+                            takeGraphLock(connection)
+                                .flatMap {
+                                    startRunTransition(connection, workOrder, subject, issuer, organization, command.commandId)
+                                }
+                                .flatMap { response -> storeCommandResponse(connection, command.commandId, 201, response) }
+                        }
+                    }
+                }
+        }
+    }
+
+    /** A new run starts only under an IN_PROGRESS parent with no open run, a readable snapshot and eligible references. */
+    private fun startRunTransition(
+        connection: SqlConnection,
+        workOrder: Row,
+        subject: String,
+        issuer: String,
+        organization: String,
+        commandId: String
+    ): Single<JsonObject> {
+        val workOrderId = workOrder.getString("work_order_id")
+        return when {
+            workOrder.getInteger("api_contract_version") == null ->
+                Single.error<JsonObject>(ManufacturingWorkOrderConflict(LEGACY_RECORD_MESSAGE))
+            workOrder.getString("work_order_status") != IN_PROGRESS_STATUS ->
+                Single.error<JsonObject>(ManufacturingWorkOrderConflict(WORK_ORDER_STATE_MESSAGE))
+            else ->
+                requireNoOpenRun(connection, workOrderId)
+                    .flatMap { Single.fromCallable { pinnedSnapshot(workOrder) } }
+                    .flatMap { lockFinishedProduct(connection, workOrder.getString("product_id")) }
+                    .flatMap { requireProductionLocation(connection, workOrder.getString("location_id")) }
+                    .flatMap { insertOpenRun(connection, workOrderId, subject, issuer) }
+                    .flatMap { runId ->
+                        insertRunStartedEvent(connection, runId, organization, subject, issuer, commandId)
+                            .flatMap { readRun(connection, runId) }
+                    }
+        }
+    }
+
+    private fun requireNoOpenRun(connection: SqlConnection, workOrderId: String): Single<Unit> =
+        connection.preparedQuery(COUNT_OPEN_RUNS_QUERY)
+            .rxExecute(Tuple.of(workOrderId))
+            .flatMap { rows ->
+                if (rows.first().getLong("total") > 0L) {
+                    Single.error<Unit>(ManufacturingWorkOrderConflict(RUN_OPEN_MESSAGE))
+                } else {
+                    Single.just(Unit)
+                }
+            }
+
+    /** Inserts the IN_PROGRESS run with zero quantities and the trusted starter. A unique violation of the open-run index is a conflict. */
+    private fun insertOpenRun(
+        connection: SqlConnection,
+        workOrderId: String,
+        subject: String,
+        issuer: String
+    ): Single<String> {
+        val runId = UUID.randomUUID().toString()
+        return connection.preparedQuery(INSERT_PRODUCTION_RUN_QUERY)
+            .rxExecute(Tuple.from(listOf(runId, workOrderId, subject, issuer)))
+            .flatMap { result -> requireOneRow(result.rowCount()).map { runId } }
+            .onErrorResumeNext { error ->
+                Single.error<String>(
+                    if (isOpenRunUniqueViolation(error)) ManufacturingWorkOrderConflict(RUN_OPEN_MESSAGE) else error
+                )
+            }
+    }
+
+    private fun insertRunStartedEvent(
+        connection: SqlConnection,
+        runId: String,
+        organization: String,
+        subject: String,
+        issuer: String,
+        commandId: String
+    ): Single<Unit> =
+        connection.preparedQuery(INSERT_RUN_STARTED_EVENT_QUERY)
+            .rxExecute(Tuple.from(listOf(UUID.randomUUID().toString(), runId, organization, subject, issuer, commandId)))
+            .flatMap { result -> requireOneRow(result.rowCount()) }
+
+    private fun readRun(connection: SqlConnection, runId: String): Single<JsonObject> =
+        connection.preparedQuery("$RUN_SELECT WHERE r.run_id = $1")
+            .rxExecute(Tuple.of(runId))
+            .map { rows -> runJson(rows.first()) }
+
+    /**
+     * True when the error chain holds the unique violation of the open-run partial index. The planning path maps every
+     * other unique violation to a number collision, so run start must not reuse that mapping.
+     */
+    internal fun isOpenRunUniqueViolation(error: Throwable): Boolean {
+        var current: Throwable? = error
+        while (current != null) {
+            if (current.message?.contains(OPEN_RUN_INDEX_NAME) == true && isUniqueViolation(current)) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
+    }
 
     fun completeProductionRun(
         workOrderId: String,
@@ -1181,6 +1308,9 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         const val RUN_EXISTS_MESSAGE = "A production run exists for this work order"
         const val PINNED_DEFINITION_MESSAGE = "Pinned bill of material does not match the work-order snapshot"
         const val PINNED_BILL_OF_MATERIAL_STATUS_MESSAGE = "Pinned bill of material is not ACTIVE or DEPRECATED"
+        const val START_RUN_OPERATION_ID = "startProductionRun"
+        const val OPEN_RUN_INDEX_NAME = "uq_production_run_one_open_per_work_order"
+        const val RUN_OPEN_MESSAGE = "A production run is already open for this work order"
         val PLAN_REQUEST_FIELDS = setOf("bomId", "locationId", "plannedQuantity", "plannedStart", "plannedEnd", "notes")
         val PLANNED_QUANTITY_PATTERN = Regex("^[0-9]{1,9}(\\.[0-9]{1,3})?$")
 
@@ -1311,6 +1441,31 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
                 organization_id, actor_subject, actor_issuer, command_id, cancellation_reason, created_at
             )
             VALUES ($1, $2, 'PLANNED', NULL, 'PLANNED'::work_order_status, $3, $4, $5, $6, NULL, NOW())
+        """
+
+        const val COUNT_OPEN_RUNS_QUERY = """
+            SELECT COUNT(*) AS total FROM production_run
+            WHERE work_order_id = $1 AND status = 'IN_PROGRESS'::run_status
+        """
+
+        /** Zero quantities and the trusted starter. run_date is the UTC date at start, not the session date. */
+        const val INSERT_PRODUCTION_RUN_QUERY = """
+            INSERT INTO production_run (
+                run_id, work_order_id, run_date, operator_id, material_consumed, output_quantity, scrap_quantity,
+                status, created_at, updated_at, api_contract_version, started_at, completed_at,
+                started_by_subject, started_by_issuer, completed_by_subject, completed_by_issuer
+            )
+            VALUES ($1, $2, (timezone('utc', now()))::date, NULL, NULL, 0, 0,
+                    'IN_PROGRESS'::run_status, timezone('utc', now()), timezone('utc', now()), 1,
+                    timezone('utc', now()), NULL, $3, $4, NULL, NULL)
+        """
+
+        const val INSERT_RUN_STARTED_EVENT_QUERY = """
+            INSERT INTO production_run_event (
+                event_id, run_id, event_type, from_status, to_status, organization_id,
+                actor_subject, actor_issuer, command_id, cancellation_reason, created_at
+            )
+            VALUES ($1, $2, 'STARTED', NULL, 'IN_PROGRESS'::run_status, $3, $4, $5, $6, NULL, NOW())
         """
 
         const val MAX_PAGE_SIZE = 100

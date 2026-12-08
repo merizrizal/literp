@@ -10,12 +10,12 @@ import io.vertx.rxjava3.ext.web.openapi.router.RouterBuilder
 import io.vertx.serviceproxy.ServiceException
 
 /**
- * Task 05.5 Chunk 5 work-order handler. The four reads call the service proxy with the trusted
- * location grant set stored by [ManufacturingScopeHandler]. planWorkOrder, startWorkOrder and
- * cancelWorkOrder call the proxy with the trusted principal subject, issuer, organization, and grant set.
- * The other three writes remain placeholders: they return 501 NOT_IMPLEMENTED only after the checks that
- * run before this handler, and make no service call. No success-shaped response is returned for them, and
- * no path, body, or principal value is echoed.
+ * Task 05.5 Chunk 6 work-order handler. The four reads call the service proxy with the trusted
+ * location grant set stored by [ManufacturingScopeHandler]. planWorkOrder, startWorkOrder, cancelWorkOrder and
+ * startProductionRun call the proxy with the trusted principal subject, issuer, organization, and grant set.
+ * The other two writes (completeWorkOrder and completeProductionRun) remain placeholders: they return 501
+ * NOT_IMPLEMENTED only after the checks that run before this handler, and make no service call. No success-shaped
+ * response is returned for them, and no path, body, or principal value is echoed.
  */
 class ManufacturingWorkOrderHandler(
     private val manufacturingWorkOrderService: ManufacturingWorkOrderService
@@ -208,7 +208,28 @@ class ManufacturingWorkOrderHandler(
             }
     }
 
-    fun startProductionRun(context: RoutingContext) = respondNotImplemented(context)
+    fun startProductionRun(context: RoutingContext) {
+        val principal = authenticatedPrincipal(context) ?: return
+        val idempotencyKey = idempotencyKeyHeader(context) ?: return
+        val workOrderId = workOrderIdPath(context) ?: return
+        // The run-start command accepts only an absent body or an empty object, as startWorkOrder does.
+        if ((requestBody(context)?.size() ?: 0) > 0) {
+            putErrorResponse(context, 400, "Start accepts no body fields")
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
+
+        manufacturingWorkOrderService.startProductionRun(
+            workOrderId,
+            idempotencyKey,
+            principal.subject,
+            principal.issuer,
+            principal.organizationId,
+            JsonArray(authorizedLocationIds.toList())
+        )
+            .onSuccess { result -> putSuccessResponse(context, 201, result) }
+            .onFailure { error -> putWorkOrderWriteFailure(context, error, "Failed to start production run") }
+    }
 
     fun completeProductionRun(context: RoutingContext) = respondNotImplemented(context)
 
