@@ -58,7 +58,7 @@ class ManufacturingWorkOrderContractTest {
                 }
                 Availability.COMMAND -> {
                     assertTrue(document.contains("Implemented command"), "${request.fileName} must document the implemented command")
-                    assertTrue(document.contains("201"), "${request.fileName} must document the 201 response")
+                    assertTrue(document.contains(request.successCode), "${request.fileName} must document the ${request.successCode} response")
                     assertTrue(document.contains("Idempotency-Key"), "${request.fileName} must document the Idempotency-Key")
                     assertFalse(document.contains("501 NOT_IMPLEMENTED"), "${request.fileName} must not document a placeholder")
                 }
@@ -116,12 +116,12 @@ class ManufacturingWorkOrderContractTest {
                 }
                 Availability.COMMAND -> {
                     assertEquals(
-                        listOf("201"),
+                        listOf(request.successCode),
                         responses.fieldNames().filter { it.startsWith("2") },
-                        "${request.operationId} must document only the 201 success response"
+                        "${request.operationId} must document only the ${request.successCode} success response"
                     )
                     assertFalse(responses.containsKey("501"), "${request.operationId} must not document a placeholder 501")
-                    COMMAND_RESPONSES.forEach { code ->
+                    (listOf(request.successCode) + COMMAND_RESPONSES).forEach { code ->
                         assertTrue(responses.containsKey(code), "${request.operationId} must document $code")
                     }
                 }
@@ -140,7 +140,7 @@ class ManufacturingWorkOrderContractTest {
         }
     }
 
-    /** READ: implemented read. COMMAND: implemented command with a 201 success. PLACEHOLDER: 501 only. */
+    /** READ: implemented read. COMMAND: implemented command with its success code. PLACEHOLDER: 501 only. */
     private enum class Availability { READ, COMMAND, PLACEHOLDER }
 
     private data class BrunoRequest(
@@ -149,7 +149,8 @@ class ManufacturingWorkOrderContractTest {
         val method: String,
         val brunoPath: String,
         val contractPath: String,
-        val availability: Availability
+        val availability: Availability,
+        val successCode: String = "201"
     )
 
     private companion object {
@@ -157,7 +158,7 @@ class ManufacturingWorkOrderContractTest {
         val JSON_SPEC: Path = Path.of("api_collections/open_api_spec/manufacturing-work-orders.json")
         val HTTP_METHODS = setOf("get", "post", "put", "patch", "delete")
         val READ_RESPONSES = listOf("200", "400", "401", "403")
-        val COMMAND_RESPONSES = listOf("201", "400", "401", "403", "404", "409")
+        val COMMAND_RESPONSES = listOf("400", "401", "403", "404", "409")
         val WRITE_RESPONSES = listOf("400", "401", "403", "501")
         val NOT_FOUND_READS = setOf("getWorkOrder", "listProductionRuns", "getProductionRun")
 
@@ -169,9 +170,9 @@ class ManufacturingWorkOrderContractTest {
             BrunoRequest("WorkOrder-List.bru", "listWorkOrders", "GET", WORK_ORDERS, WORK_ORDERS, Availability.READ),
             BrunoRequest("WorkOrder-Plan.bru", "planWorkOrder", "POST", WORK_ORDERS, WORK_ORDERS, Availability.COMMAND),
             BrunoRequest("WorkOrder-Get.bru", "getWorkOrder", "GET", WORK_ORDER.replace("{workOrderId}", "{{workOrderId}}"), WORK_ORDER, Availability.READ),
-            BrunoRequest("WorkOrder-Start.bru", "startWorkOrder", "POST", "$WORK_ORDER/start".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/start", Availability.PLACEHOLDER),
+            BrunoRequest("WorkOrder-Start.bru", "startWorkOrder", "POST", "$WORK_ORDER/start".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/start", Availability.COMMAND, "200"),
             BrunoRequest("WorkOrder-Complete.bru", "completeWorkOrder", "POST", "$WORK_ORDER/complete".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/complete", Availability.PLACEHOLDER),
-            BrunoRequest("WorkOrder-Cancel.bru", "cancelWorkOrder", "POST", "$WORK_ORDER/cancel".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/cancel", Availability.PLACEHOLDER),
+            BrunoRequest("WorkOrder-Cancel.bru", "cancelWorkOrder", "POST", "$WORK_ORDER/cancel".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/cancel", Availability.COMMAND, "200"),
             BrunoRequest("ProductionRun-List.bru", "listProductionRuns", "GET", "$WORK_ORDER/runs".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/runs", Availability.READ),
             BrunoRequest("ProductionRun-Get.bru", "getProductionRun", "GET", RUN.replace("{workOrderId}", "{{workOrderId}}").replace("{runId}", "{{runId}}"), RUN, Availability.READ),
             BrunoRequest("ProductionRun-Start.bru", "startProductionRun", "POST", "$WORK_ORDER/runs".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/runs", Availability.PLACEHOLDER),

@@ -12,14 +12,17 @@ operations (Task 05.5).
 The YAML and JSON documents describe the same ten operations. The JSON asset
 is kept synchronized with the YAML source and the application version (`0.0.1`).
 
-## API status: Chunk 4 plan command, Chunk 3 reads, and five placeholders
+## API status: Chunk 5 start and cancel, Chunk 4 plan command, Chunk 3 reads, and three placeholders
 
 Four reads are implemented in Task 05.5 Chunk 3: `listWorkOrders`, `getWorkOrder`,
 `listProductionRuns`, and `getProductionRun`. Each returns `200` with scoped data only
 after the checks listed below, and performs no write. `planWorkOrder` is implemented in
 Task 05.5 Chunk 4: it returns `201` with one new `PLANNED` work order (see
-[Plan command](#plan-command-chunk-4)). The five other write operations are still
-**placeholders**: each returns `501 NOT_IMPLEMENTED` only after those checks, persists
+[Plan command](#plan-command-chunk-4)). `startWorkOrder` and `cancelWorkOrder` are
+implemented in Task 05.5 Chunk 5: they return `200` (see
+[Start and cancel commands](#start-and-cancel-commands-chunk-5)). The three other write
+operations (`completeWorkOrder`, `startProductionRun`, and `completeProductionRun`) are
+still **placeholders**: each returns `501 NOT_IMPLEMENTED` only after those checks, persists
 nothing, reserves no `Idempotency-Key`, writes no event or ledger row, and returns no
 success response.
 
@@ -32,9 +35,10 @@ The request order is fixed:
    refused;
 4. location-grant presence (`403 FORBIDDEN` when the principal has no location
    grants);
-5. for the five write placeholders, `501 NOT_IMPLEMENTED` with the standard error
-   envelope; for `planWorkOrder`, the create-or-replay behavior in the plan section;
-   for the four reads, the SQL-scoped result described below.
+5. for the three write placeholders, `501 NOT_IMPLEMENTED` with the standard error
+   envelope; for `planWorkOrder`, `startWorkOrder`, and `cancelWorkOrder`, the create,
+   transition, or replay behavior in their sections; for the four reads, the SQL-scoped
+   result described below.
 
 The placeholder does not echo any path identifier, request body value, or
 principal value into its response.
@@ -83,13 +87,68 @@ retried. Deprecating the bill of material later does not change the snapshot. A 
 `PLANNED` order has no completed output, so its yield is `null` and its `planVariance`
 is `-plannedQuantity`.
 
+### Start and cancel commands (Chunk 5)
+
+`startWorkOrder` and `cancelWorkOrder` change one parent work order. Each writes one
+event and one command-ledger row in the same transaction. After the gate checks above,
+and before any SQL, both require a bounded `Idempotency-Key` (1 to 128 characters).
+`startWorkOrder` accepts only an absent body or an empty object. `cancelWorkOrder`
+requires a `reason` that is nonblank after trimming and at most 500 characters, and
+rejects any other field (`400 VALIDATION_ERROR`).
+
+The order row is locked first, scoped to the trusted location grant in SQL. A missing
+order and an order outside the grant both return `404 RESOURCE_NOT_FOUND` with the same
+body. An empty grant returns `403`. The command key is then claimed in
+`manufacturing_command_ledger` for the trusted organization, subject, issuer, operation
+(`startWorkOrder` or `cancelWorkOrder`), and target (the work-order ID). The fingerprint
+covers the operation name and, for cancel, the trimmed reason only. Then the graph
+advisory lock is taken. For a start of a `PLANNED` order, the pinned bill of material,
+finished product, and location are then locked and rechecked.
+
+- The same key with the same fingerprint replays the saved `200` body and writes nothing.
+  The response carries the current request ID.
+- The same key with a different reason returns `409 CONFLICT`.
+- A legacy order (`api_contract_version IS NULL`) is read-only. Start and cancel return
+  `409` for a new key, including a repeat that would otherwise be a no-op, and write
+  nothing.
+
+Start:
+
+- `PLANNED` order: the pinned bill of material must still be `ACTIVE` or `DEPRECATED`
+  (`409` otherwise). Its ID, version, and product, and each component line (line ID,
+  component product, quantity per unit, scrap percentage, and sequence), must match the
+  execution snapshot. Any mismatch returns `409` and is treated as a corrupt definition.
+  The finished product must be an active `STOCK` product, and the location an active
+  `PRODUCTION` location (`409` when not eligible). The order becomes `IN_PROGRESS`, its
+  actual start is set once, and a `STARTED` event records the starter. The snapshot is
+  not rewritten.
+- `IN_PROGRESS` order with a new key: the current state is returned with `200`, with no
+  event and no recheck of mutable references.
+- `CANCELLED` or `COMPLETED` order: `409`.
+
+Cancel:
+
+- `PLANNED` or `IN_PROGRESS` order with no production run: the order becomes `CANCELLED`
+  with zero actual quantity, an actual end, the cancellation timestamp, the cancelling
+  actor, and the stored reason. An actual start is kept: a `PLANNED` order has none, and an
+  `IN_PROGRESS` order keeps its start. A `CANCELLED` event records the prior status.
+  Cancellation does not recheck the bill of material, product, or location, so a later
+  deactivation cannot strand planned work.
+- An order with any production run: `409`. Cancellation after a run is not supported.
+- A `CANCELLED` order with the same reason, under a new key: `200` with the current state
+  and no event. A different reason: `409`.
+- A `COMPLETED` order: `409`.
+
+Neither command writes stock, reservation, payment, or movement rows, and neither creates
+a production result. The `200` body is the work order, in the same shape as the read.
+
 ### Placeholder scope limit
 
-The five write placeholders check grant presence only. They do not query the database,
+The three write placeholders check grant presence only. They do not query the database,
 do not parse the request body, and do not verify that a specific work order or run is
 within the caller's locations. Those predicates arrive with the implementing chunks:
 
-- the work-order location predicate for lifecycle writes (Chunk 5 onward);
+- the work-order location predicate for `completeWorkOrder` (a later chunk);
 - the `(workOrderId, runId)` pair predicate for run writes (Chunk 6 onward).
 
 Because a placeholder reveals no resource data, a `501` for a work-order identifier
@@ -154,7 +213,8 @@ computed in exact `BigDecimal` with explicit scale and rounded HALF_UP. Timestam
 UTC RFC 3339 with a `Z` suffix. Yield is weighted from totals over completed runs,
 not averaged from run percentages.
 
-The plan command returns `201` with `{ "data": <work order> }`. Its refusals use the
+The plan command returns `201`, and the start and cancel commands return `200`, each with
+`{ "data": <work order> }`. Their refusals use the
 standard error envelope with `VALIDATION_ERROR`, `FORBIDDEN`, `RESOURCE_NOT_FOUND`, or
 `CONFLICT`. Write placeholder responses use the same envelope:
 
@@ -187,8 +247,8 @@ The requests are under `../Literp` with sequence numbers 58 through 67:
 
 All requests use `auth: inherit`, contain no credential literal, and document
 their HTTP method, path, `operationId`, and status (`Implemented read` for the four
-reads; `Implemented command` for `planWorkOrder`; `501` placeholder for the five other
-writes). They use only the
+reads; `Implemented command` for `planWorkOrder`, `startWorkOrder`, and `cancelWorkOrder`;
+`501` placeholder for the three other writes). They use only the
 `{{workOrderId}}`, `{{runId}}`, `{{bomId}}`, and `{{locationId}}` placeholders.
 Idempotency-Key values are literal sample strings.
 
@@ -210,11 +270,13 @@ application version, and is canonically equal. The contract test checks the ten
 Bruno requests and the JSON twin's routes. The four reads document `200`, `400`,
 `401`, and `403` (plus `404` where a resource can be missing), and no `501`.
 `planWorkOrder` documents `201`, `400`, `401`, `403`, `404`, and `409`, and no `501`.
-The other five writes document `400`, `401`, `403`, and `501`, and no `2xx`. The HTTP
+`startWorkOrder` and `cancelWorkOrder` document `200`, `400`, `401`, `403`, `404`, and
+`409`, and no `501`. The other three writes document `400`, `401`, `403`, and `501`, and
+no `2xx`. The HTTP
 test covers anonymous, wrong-capability, no-grant, operator-eligibility, and missing-key
 cases for all ten operations through the production router. Those cases do not use the
 database.
 
-The read-behavior and plan HTTP tests and `ManufacturingWorkOrderRepositoryTest` need the
+The read-behavior, plan, start, and cancel HTTP tests and `ManufacturingWorkOrderRepositoryTest` need the
 confirmed disposable `literp_task055_<UTC14>` database in both `LITERP_TEST_PG_DATABASE`
 and `LITERP_PG_DATABASE`. Without it they skip with a reason. A skip is not acceptance.

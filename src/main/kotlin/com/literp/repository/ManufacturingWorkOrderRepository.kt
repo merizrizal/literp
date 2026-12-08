@@ -31,9 +31,9 @@ class ManufacturingWorkOrderForbidden(message: String) : RuntimeException(messag
 class ManufacturingWorkOrderConflict(message: String) : IllegalStateException(message)
 
 /**
- * Task 05.5 Chunk 4 repository. The four reads are scoped in SQL by the work-order location.
- * `planWorkOrder` is the only command implemented here; the other five commands are explicit
- * failures and never report success. Client values are bound as parameters; sort columns come
+ * Task 05.5 Chunk 5 repository. The four reads are scoped in SQL by the work-order location.
+ * `planWorkOrder`, `startWorkOrder`, and `cancelWorkOrder` are implemented here; the other three commands
+ * are explicit failures and never report success. Client values are bound as parameters; sort columns come
  * only from allowlist constants.
  */
 class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, ManufacturingWorkOrderRepository::class.java) {
@@ -176,7 +176,10 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
             takeGraphLock(connection)
                 .flatMap { lockPlanBillOfMaterial(connection, request.bomId) }
                 .flatMap { bom ->
-                    claimPlanCommand(connection, organization, subject, issuer, normalizedKey, fingerprint)
+                    claimCommand(
+                        connection, organization, subject, issuer, PLAN_OPERATION_ID, PLAN_TARGET_ID,
+                        normalizedKey, fingerprint
+                    )
                         .flatMap { command ->
                             val storedResponse = command.responsePayload
                             if (storedResponse != null) {
@@ -218,7 +221,7 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         val notes: String?
     )
 
-    private data class PlanCommandState(val commandId: String, val responsePayload: JsonObject?)
+    private data class CommandState(val commandId: String, val responsePayload: JsonObject?)
 
     private fun parsePlanRequest(payload: JsonObject): PlanRequest {
         if (payload.fieldNames().any { it !in PLAN_REQUEST_FIELDS }) {
@@ -325,31 +328,37 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
                 }
             }
 
-    private fun claimPlanCommand(
+    /**
+     * Claims one command key in the ledger for a given operation and target. A claim for the same scope
+     * returns the stored state; a different fingerprint is a conflict. Plan, start, and cancel share this claim.
+     */
+    private fun claimCommand(
         connection: SqlConnection,
         organizationId: String,
         actorSubject: String,
         actorIssuer: String,
+        operationId: String,
+        targetId: String,
         idempotencyKey: String,
         requestFingerprint: String
-    ): Single<PlanCommandState> {
-        val scope = Tuple.from(listOf(organizationId, actorSubject, PLAN_OPERATION_ID, PLAN_TARGET_ID, idempotencyKey, actorIssuer))
+    ): Single<CommandState> {
+        val scope = Tuple.from(listOf(organizationId, actorSubject, operationId, targetId, idempotencyKey, actorIssuer))
         val candidateCommandId = UUID.randomUUID().toString()
-        return connection.preparedQuery(SELECT_PLAN_COMMAND_LEDGER_QUERY)
+        return connection.preparedQuery(SELECT_COMMAND_LEDGER_QUERY)
             .rxExecute(scope)
             .flatMap { existing ->
                 if (existing.size() > 0) {
-                    Single.just(readPlanCommandState(existing.first(), requestFingerprint))
+                    Single.just(readCommandState(existing.first(), requestFingerprint))
                 } else {
-                    connection.preparedQuery(INSERT_PLAN_COMMAND_LEDGER_QUERY)
+                    connection.preparedQuery(INSERT_COMMAND_LEDGER_QUERY)
                         .rxExecute(
                             Tuple.from(
                                 listOf(
                                     candidateCommandId,
                                     organizationId,
                                     actorSubject,
-                                    PLAN_OPERATION_ID,
-                                    PLAN_TARGET_ID,
+                                    operationId,
+                                    targetId,
                                     idempotencyKey,
                                     requestFingerprint,
                                     actorIssuer
@@ -358,16 +367,16 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
                         )
                         .flatMap { inserted ->
                             if (inserted.size() > 0) {
-                                Single.just(PlanCommandState(candidateCommandId, null))
+                                Single.just(CommandState(candidateCommandId, null))
                             } else {
                                 // Another transaction won the same key. Its row is committed by now, so re-read it.
-                                connection.preparedQuery(SELECT_PLAN_COMMAND_LEDGER_QUERY)
+                                connection.preparedQuery(SELECT_COMMAND_LEDGER_QUERY)
                                     .rxExecute(scope)
                                     .flatMap { retry ->
                                         if (retry.size() == 0) {
-                                            Single.error<PlanCommandState>(IllegalStateException("Failed to claim work-order command key"))
+                                            Single.error<CommandState>(IllegalStateException("Failed to claim work-order command key"))
                                         } else {
-                                            Single.just(readPlanCommandState(retry.first(), requestFingerprint))
+                                            Single.just(readCommandState(retry.first(), requestFingerprint))
                                         }
                                     }
                             }
@@ -376,13 +385,13 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
             }
     }
 
-    private fun readPlanCommandState(row: Row, expectedFingerprint: String): PlanCommandState {
+    private fun readCommandState(row: Row, expectedFingerprint: String): CommandState {
         if (row.getString("request_fingerprint") != expectedFingerprint) {
             throw ManufacturingWorkOrderConflict(IDEMPOTENCY_CONFLICT_MESSAGE)
         }
         val payload = row.getJsonObject("response_payload")
             ?: throw ManufacturingWorkOrderConflict(IDEMPOTENCY_CONFLICT_MESSAGE)
-        return PlanCommandState(row.getString("command_id"), payload)
+        return CommandState(row.getString("command_id"), payload)
     }
 
     private fun requireActiveBillOfMaterial(bom: Row): Single<Unit> =
@@ -541,7 +550,7 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         responseStatus: Int,
         responsePayload: JsonObject
     ): Single<JsonObject> =
-        connection.preparedQuery(STORE_PLAN_COMMAND_RESPONSE_QUERY)
+        connection.preparedQuery(STORE_COMMAND_RESPONSE_QUERY)
             .rxExecute(Tuple.tuple().addString(commandId).addInteger(responseStatus).addValue(responsePayload))
             .flatMap { result ->
                 if (result.rowCount() == 0) {
@@ -558,13 +567,99 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         else -> this
     }
 
+    /**
+     * Starts one PLANNED work order, or returns the current state of an IN_PROGRESS one. Lock order: the scoped
+     * work-order row, then the command claim, then the graph advisory lock, then, for a PLANNED order only, the
+     * pinned BOM row, the finished-product row and the location row. A saved response replays without a write.
+     * A legacy order and a CANCELLED or COMPLETED order are refused, and the refusal writes nothing.
+     */
     fun startWorkOrder(
         workOrderId: String,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: Set<String>
-    ): Single<JsonObject> = notImplemented("startWorkOrder")
+    ): Single<JsonObject> = Single.defer {
+        val normalizedWorkOrderId = requiredUuid(workOrderId, "workOrderId").lowercase()
+        val normalizedKey = requiredIdempotencyKey(idempotencyKey)
+        val subject = requiredTrustedValue(actorSubject, "actorSubject")
+        val issuer = requiredTrustedValue(actorIssuer, "actorIssuer")
+        val organization = requiredTrustedValue(organizationId, "organizationId")
+        requireGrants(authorizedLocationIds)
+        val fingerprint = commandFingerprint(START_OPERATION_ID, "")
+
+        inTransaction { connection ->
+            lockScopedWorkOrder(connection, normalizedWorkOrderId, authorizedLocationIds)
+                .flatMap { workOrder ->
+                    claimCommand(
+                        connection, organization, subject, issuer, START_OPERATION_ID, normalizedWorkOrderId,
+                        normalizedKey, fingerprint
+                    ).flatMap { command ->
+                        val storedResponse = command.responsePayload
+                        if (storedResponse != null) {
+                            Single.just(storedResponse)
+                        } else {
+                            takeGraphLock(connection)
+                                .flatMap {
+                                    startWorkOrderTransition(connection, workOrder, subject, issuer, organization, command.commandId)
+                                }
+                                .flatMap { response -> storeCommandResponse(connection, command.commandId, 200, response) }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun startWorkOrderTransition(
+        connection: SqlConnection,
+        workOrder: Row,
+        subject: String,
+        issuer: String,
+        organization: String,
+        commandId: String
+    ): Single<JsonObject> {
+        val workOrderId = workOrder.getString("work_order_id")
+        val status = workOrder.getString("work_order_status")
+        return when {
+            workOrder.getInteger("api_contract_version") == null ->
+                Single.error<JsonObject>(ManufacturingWorkOrderConflict(LEGACY_RECORD_MESSAGE))
+            status == PLANNED_STATUS ->
+                startPlannedWorkOrder(connection, workOrder, subject, issuer, organization, commandId)
+            status == IN_PROGRESS_STATUS -> readWorkOrder(connection, workOrderId)
+            else -> Single.error<JsonObject>(ManufacturingWorkOrderConflict(WORK_ORDER_STATE_MESSAGE))
+        }
+    }
+
+    /** A PLANNED order is started only when its pinned definition still matches and its references are eligible. */
+    private fun startPlannedWorkOrder(
+        connection: SqlConnection,
+        workOrder: Row,
+        subject: String,
+        issuer: String,
+        organization: String,
+        commandId: String
+    ): Single<JsonObject> {
+        val workOrderId = workOrder.getString("work_order_id")
+        val bomId = workOrder.getString("bom_id")
+        val snapshot = pinnedSnapshot(workOrder)
+        return lockPlanBillOfMaterial(connection, bomId)
+            .flatMap { bom ->
+                verifyPinnedBillOfMaterial(bom, workOrder, snapshot)
+                loadBillOfMaterialComponents(connection, bomId)
+                    .map { components -> verifyPinnedComponents(components, snapshot) }
+            }
+            .flatMap { lockFinishedProduct(connection, workOrder.getString("product_id")) }
+            .flatMap { requireProductionLocation(connection, workOrder.getString("location_id")) }
+            .flatMap { updateWorkOrderToInProgress(connection, workOrderId, subject, issuer) }
+            .flatMap {
+                insertTransitionEvent(
+                    connection, workOrderId, STARTED_EVENT_TYPE, PLANNED_STATUS, IN_PROGRESS_STATUS,
+                    organization, subject, issuer, commandId, null
+                )
+            }
+            .flatMap { readWorkOrder(connection, workOrderId) }
+    }
 
     fun completeWorkOrder(
         workOrderId: String,
@@ -574,14 +669,251 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         authorizedLocationIds: Set<String>
     ): Single<JsonObject> = notImplemented("completeWorkOrder")
 
+    /**
+     * Cancels a PLANNED or IN_PROGRESS work order that has no production run. It uses the same lock order as
+     * startWorkOrder. A CANCELLED order repeats only with the same reason. The cancellation records zero actual
+     * output and an end time, keeps any actual start, and fabricates no production result.
+     */
     fun cancelWorkOrder(
         workOrderId: String,
         payload: JsonObject,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: Set<String>
-    ): Single<JsonObject> = notImplemented("cancelWorkOrder")
+    ): Single<JsonObject> = Single.defer {
+        val normalizedWorkOrderId = requiredUuid(workOrderId, "workOrderId").lowercase()
+        val reason = parseCancelRequest(payload)
+        val normalizedKey = requiredIdempotencyKey(idempotencyKey)
+        val subject = requiredTrustedValue(actorSubject, "actorSubject")
+        val issuer = requiredTrustedValue(actorIssuer, "actorIssuer")
+        val organization = requiredTrustedValue(organizationId, "organizationId")
+        requireGrants(authorizedLocationIds)
+        val fingerprint = commandFingerprint(CANCEL_OPERATION_ID, reason)
+
+        inTransaction { connection ->
+            lockScopedWorkOrder(connection, normalizedWorkOrderId, authorizedLocationIds)
+                .flatMap { workOrder ->
+                    claimCommand(
+                        connection, organization, subject, issuer, CANCEL_OPERATION_ID, normalizedWorkOrderId,
+                        normalizedKey, fingerprint
+                    ).flatMap { command ->
+                        val storedResponse = command.responsePayload
+                        if (storedResponse != null) {
+                            Single.just(storedResponse)
+                        } else {
+                            takeGraphLock(connection)
+                                .flatMap {
+                                    cancelWorkOrderTransition(
+                                        connection, workOrder, reason, subject, issuer, organization, command.commandId
+                                    )
+                                }
+                                .flatMap { response -> storeCommandResponse(connection, command.commandId, 200, response) }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun cancelWorkOrderTransition(
+        connection: SqlConnection,
+        workOrder: Row,
+        reason: String,
+        subject: String,
+        issuer: String,
+        organization: String,
+        commandId: String
+    ): Single<JsonObject> {
+        val workOrderId = workOrder.getString("work_order_id")
+        val status = workOrder.getString("work_order_status")
+        return when {
+            workOrder.getInteger("api_contract_version") == null ->
+                Single.error<JsonObject>(ManufacturingWorkOrderConflict(LEGACY_RECORD_MESSAGE))
+            status == CANCELLED_STATUS ->
+                if (workOrder.getString("cancellation_reason") == reason) {
+                    readWorkOrder(connection, workOrderId)
+                } else {
+                    Single.error<JsonObject>(ManufacturingWorkOrderConflict(CANCELLATION_REASON_MESSAGE))
+                }
+            status == PLANNED_STATUS || status == IN_PROGRESS_STATUS ->
+                requireNoProductionRun(connection, workOrderId)
+                    .flatMap { updateWorkOrderToCancelled(connection, workOrderId, reason, subject, issuer) }
+                    .flatMap {
+                        insertTransitionEvent(
+                            connection, workOrderId, CANCELLED_EVENT_TYPE, status, CANCELLED_STATUS,
+                            organization, subject, issuer, commandId, reason
+                        )
+                    }
+                    .flatMap { readWorkOrder(connection, workOrderId) }
+            else -> Single.error<JsonObject>(ManufacturingWorkOrderConflict(WORK_ORDER_STATE_MESSAGE))
+        }
+    }
+
+    private fun requireGrants(authorizedLocationIds: Set<String>) {
+        if (authorizedLocationIds.isEmpty()) {
+            throw ManufacturingWorkOrderForbidden(FORBIDDEN_MESSAGE)
+        }
+    }
+
+    private fun parseCancelRequest(payload: JsonObject): String {
+        if (payload.fieldNames().any { it != CANCEL_REASON_FIELD }) {
+            throw ManufacturingWorkOrderValidation("Unsupported cancellation field")
+        }
+        val raw = payload.getValue(CANCEL_REASON_FIELD) as? String
+            ?: throw ManufacturingWorkOrderValidation("reason is required")
+        val reason = raw.trim()
+        if (reason.isEmpty() || reason.length > MAX_CANCELLATION_REASON_LENGTH) {
+            throw ManufacturingWorkOrderValidation("reason must be 1 to $MAX_CANCELLATION_REASON_LENGTH characters")
+        }
+        return reason
+    }
+
+    /** Operation name and normalised semantic payload only. Request IDs, times and grants are excluded. */
+    private fun commandFingerprint(operationId: String, semanticPayload: String): String {
+        val canonical = listOf(operationId, semanticPayload).joinToString(FIELD_SEPARATOR)
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(StandardCharsets.UTF_8))
+        return HexFormat.of().formatHex(digest)
+    }
+
+    /** Locks the work-order row in SQL, scoped to the trusted grants. A missing or out-of-grant order is not found. */
+    private fun lockScopedWorkOrder(
+        connection: SqlConnection,
+        workOrderId: String,
+        authorizedLocationIds: Set<String>
+    ): Single<Row> {
+        val params = mutableListOf<Any?>(workOrderId)
+        val scope = scopePredicate(params, "location_id", authorizedLocationIds)
+        return connection.preparedQuery("$LOCK_WORK_ORDER_QUERY_PREFIX $scope FOR UPDATE")
+            .rxExecute(Tuple.from(params))
+            .flatMap { rows ->
+                if (rows.size() == 0) {
+                    Single.error<Row>(ManufacturingWorkOrderNotFound(WORK_ORDER_NOT_FOUND_MESSAGE))
+                } else {
+                    Single.just(rows.first())
+                }
+            }
+    }
+
+    private fun readWorkOrder(connection: SqlConnection, workOrderId: String): Single<JsonObject> =
+        connection.preparedQuery("$WORK_ORDER_SELECT WHERE w.work_order_id = $1 GROUP BY w.work_order_id")
+            .rxExecute(Tuple.of(workOrderId))
+            .map { rows -> workOrderJson(rows.first()) }
+
+    private fun requireNoProductionRun(connection: SqlConnection, workOrderId: String): Single<Unit> =
+        connection.preparedQuery(COUNT_PRODUCTION_RUNS_QUERY)
+            .rxExecute(Tuple.of(workOrderId))
+            .flatMap { rows ->
+                if (rows.first().getLong("total") > 0L) {
+                    Single.error<Unit>(ManufacturingWorkOrderConflict(RUN_EXISTS_MESSAGE))
+                } else {
+                    Single.just(Unit)
+                }
+            }
+
+    private fun updateWorkOrderToInProgress(
+        connection: SqlConnection,
+        workOrderId: String,
+        subject: String,
+        issuer: String
+    ): Single<Unit> =
+        connection.preparedQuery(START_WORK_ORDER_UPDATE_QUERY)
+            .rxExecute(Tuple.from(listOf(workOrderId, subject, issuer)))
+            .flatMap { result -> requireOneRow(result.rowCount()) }
+
+    private fun updateWorkOrderToCancelled(
+        connection: SqlConnection,
+        workOrderId: String,
+        reason: String,
+        subject: String,
+        issuer: String
+    ): Single<Unit> =
+        connection.preparedQuery(CANCEL_WORK_ORDER_UPDATE_QUERY)
+            .rxExecute(Tuple.from(listOf(workOrderId, subject, issuer, reason)))
+            .flatMap { result -> requireOneRow(result.rowCount()) }
+
+    private fun insertTransitionEvent(
+        connection: SqlConnection,
+        workOrderId: String,
+        eventType: String,
+        fromStatus: String,
+        toStatus: String,
+        organization: String,
+        subject: String,
+        issuer: String,
+        commandId: String,
+        cancellationReason: String?
+    ): Single<Unit> =
+        connection.preparedQuery(INSERT_TRANSITION_EVENT_QUERY)
+            .rxExecute(
+                Tuple.from(
+                    listOf(
+                        UUID.randomUUID().toString(), workOrderId, eventType, fromStatus, toStatus,
+                        organization, subject, issuer, commandId, cancellationReason
+                    )
+                )
+            )
+            .flatMap { result -> requireOneRow(result.rowCount()) }
+
+    /** A guarded UPDATE that does not match exactly one row means the state changed under the lock: refuse it. */
+    private fun requireOneRow(rowCount: Int): Single<Unit> =
+        if (rowCount == 1) {
+            Single.just(Unit)
+        } else {
+            Single.error<Unit>(ManufacturingWorkOrderConflict(WORK_ORDER_STATE_MESSAGE))
+        }
+
+    /** Reads the pinned execution snapshot. The json column may arrive as text or as a parsed object. */
+    private fun pinnedSnapshot(workOrder: Row): JsonObject {
+        val snapshot = when (val value = workOrder.getValue("execution_snapshot")) {
+            is JsonObject -> value
+            is String -> runCatching { JsonObject(value) }.getOrNull()
+            else -> null
+        }
+        return snapshot ?: throw ManufacturingWorkOrderConflict(PINNED_DEFINITION_MESSAGE)
+    }
+
+    /** The pinned BOM must still be ACTIVE or DEPRECATED, and must be the same BOM, version and product. */
+    private fun verifyPinnedBillOfMaterial(bom: Row, workOrder: Row, snapshot: JsonObject) {
+        val status = bom.getString("bom_status_text")
+        if (status != ACTIVE_BOM_STATUS && status != DEPRECATED_BOM_STATUS) {
+            throw ManufacturingWorkOrderConflict(PINNED_BILL_OF_MATERIAL_STATUS_MESSAGE)
+        }
+        val bomId = workOrder.getString("bom_id")
+        val productId = workOrder.getString("product_id")
+        val identityMatches = snapshot.getString("bomId") == bomId &&
+            bom.getString("bom_id") == bomId &&
+            snapshot.getInteger("bomVersion") == bom.getInteger("bom_version") &&
+            snapshot.getString("finishedProductId") == productId &&
+            bom.getString("product_id") == productId
+        if (!identityMatches) {
+            throw ManufacturingWorkOrderConflict(PINNED_DEFINITION_MESSAGE)
+        }
+    }
+
+    /** Every pinned component must match a current BOM line on identity, product, quantity, scrap and sequence. */
+    private fun verifyPinnedComponents(components: List<Row>, snapshot: JsonObject) {
+        val pinned = snapshot.getJsonArray("components")
+        if (pinned == null || pinned.size() != components.size) {
+            throw ManufacturingWorkOrderConflict(PINNED_DEFINITION_MESSAGE)
+        }
+        val linesById = components.associateBy { it.getString("bom_line_id") }
+        for (index in 0 until pinned.size()) {
+            val expected = pinned.getJsonObject(index)
+            val actual = linesById[expected.getString("bomLineId")]
+                ?: throw ManufacturingWorkOrderConflict(PINNED_DEFINITION_MESSAGE)
+            val matches = actual.getString("component_product_id") == expected.getString("componentProductId") &&
+                actual.getBigDecimal("quantity_per_unit").compareTo(pinnedDecimal(expected.getString("quantityPerUnit"))) == 0 &&
+                actual.getBigDecimal("scrap_percentage").compareTo(pinnedDecimal(expected.getString("scrapPercentage"))) == 0 &&
+                actual.getInteger("sequence") == expected.getInteger("sequence")
+            if (!matches) {
+                throw ManufacturingWorkOrderConflict(PINNED_DEFINITION_MESSAGE)
+            }
+        }
+    }
+
+    private fun pinnedDecimal(value: String?): BigDecimal =
+        runCatching { BigDecimal(value) }.getOrElse { throw ManufacturingWorkOrderConflict(PINNED_DEFINITION_MESSAGE) }
 
     fun startProductionRun(
         workOrderId: String,
@@ -816,6 +1148,16 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
     private companion object {
         const val PLAN_OPERATION_ID = "planWorkOrder"
         const val PLAN_TARGET_ID = "work_order_collection"
+        const val START_OPERATION_ID = "startWorkOrder"
+        const val CANCEL_OPERATION_ID = "cancelWorkOrder"
+        const val CANCEL_REASON_FIELD = "reason"
+        const val MAX_CANCELLATION_REASON_LENGTH = 500
+        const val PLANNED_STATUS = "PLANNED"
+        const val IN_PROGRESS_STATUS = "IN_PROGRESS"
+        const val CANCELLED_STATUS = "CANCELLED"
+        const val DEPRECATED_BOM_STATUS = "DEPRECATED"
+        const val STARTED_EVENT_TYPE = "STARTED"
+        const val CANCELLED_EVENT_TYPE = "CANCELLED"
         const val FIELD_SEPARATOR = "\u001f"
         const val MAX_IDEMPOTENCY_KEY_LENGTH = 128
         const val MAX_NOTES_LENGTH = 2000
@@ -833,6 +1175,12 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         const val FINISHED_PRODUCT_MESSAGE = "Finished product must be an active STOCK product"
         const val LOCATION_NOT_FOUND_MESSAGE = "Location not found"
         const val LOCATION_MESSAGE = "Location must be an active PRODUCTION location"
+        const val LEGACY_RECORD_MESSAGE = "Legacy work order is read-only"
+        const val WORK_ORDER_STATE_MESSAGE = "Work order is not in a state that allows this command"
+        const val CANCELLATION_REASON_MESSAGE = "Work order is already cancelled with a different reason"
+        const val RUN_EXISTS_MESSAGE = "A production run exists for this work order"
+        const val PINNED_DEFINITION_MESSAGE = "Pinned bill of material does not match the work-order snapshot"
+        const val PINNED_BILL_OF_MATERIAL_STATUS_MESSAGE = "Pinned bill of material is not ACTIVE or DEPRECATED"
         val PLAN_REQUEST_FIELDS = setOf("bomId", "locationId", "plannedQuantity", "plannedStart", "plannedEnd", "notes")
         val PLANNED_QUANTITY_PATTERN = Regex("^[0-9]{1,9}(\\.[0-9]{1,3})?$")
 
@@ -870,7 +1218,7 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
             FOR UPDATE
         """
 
-        const val SELECT_PLAN_COMMAND_LEDGER_QUERY = """
+        const val SELECT_COMMAND_LEDGER_QUERY = """
             SELECT command_id, request_fingerprint, response_payload
             FROM manufacturing_command_ledger
             WHERE organization_id = $1
@@ -882,7 +1230,7 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
             FOR UPDATE
         """
 
-        const val INSERT_PLAN_COMMAND_LEDGER_QUERY = """
+        const val INSERT_COMMAND_LEDGER_QUERY = """
             INSERT INTO manufacturing_command_ledger (
                 command_id, organization_id, actor_subject, operation_id, target_id,
                 idempotency_key, request_fingerprint, issuer
@@ -893,7 +1241,7 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
             RETURNING command_id
         """
 
-        const val STORE_PLAN_COMMAND_RESPONSE_QUERY = """
+        const val STORE_COMMAND_RESPONSE_QUERY = """
             UPDATE manufacturing_command_ledger
             SET response_status = $2, response_payload = $3, updated_at = NOW()
             WHERE command_id = $1
@@ -901,6 +1249,49 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         """
 
         const val NEXT_WORK_ORDER_NUMBER_QUERY = "SELECT nextval('work_order_number_seq') AS sequence_value"
+
+        /** The scoped predicate is appended after this prefix. The order row is locked with FOR UPDATE. */
+        const val LOCK_WORK_ORDER_QUERY_PREFIX = """
+            SELECT work_order_id, status::text AS work_order_status, product_id, bom_id, location_id,
+                   api_contract_version, cancellation_reason, execution_snapshot
+            FROM work_order
+            WHERE work_order_id = $1 AND
+        """
+
+        const val COUNT_PRODUCTION_RUNS_QUERY = "SELECT COUNT(*) AS total FROM production_run WHERE work_order_id = $1"
+
+        const val START_WORK_ORDER_UPDATE_QUERY = """
+            UPDATE work_order
+            SET status = 'IN_PROGRESS'::work_order_status,
+                actual_start = timezone('utc', now()),
+                started_by_subject = $2,
+                started_by_issuer = $3,
+                updated_at = NOW()
+            WHERE work_order_id = $1
+              AND status = 'PLANNED'::work_order_status
+        """
+
+        const val CANCEL_WORK_ORDER_UPDATE_QUERY = """
+            UPDATE work_order
+            SET status = 'CANCELLED'::work_order_status,
+                actual_quantity = 0,
+                actual_end = timezone('utc', now()),
+                cancelled_at = timezone('utc', now()),
+                cancelled_by_subject = $2,
+                cancelled_by_issuer = $3,
+                cancellation_reason = $4,
+                updated_at = NOW()
+            WHERE work_order_id = $1
+              AND status IN ('PLANNED'::work_order_status, 'IN_PROGRESS'::work_order_status)
+        """
+
+        const val INSERT_TRANSITION_EVENT_QUERY = """
+            INSERT INTO work_order_event (
+                event_id, work_order_id, event_type, from_status, to_status,
+                organization_id, actor_subject, actor_issuer, command_id, cancellation_reason, created_at
+            )
+            VALUES ($1, $2, $3, $4::work_order_status, $5::work_order_status, $6, $7, $8, $9, $10, NOW())
+        """
 
         const val INSERT_PLANNED_WORK_ORDER_QUERY = """
             INSERT INTO work_order (

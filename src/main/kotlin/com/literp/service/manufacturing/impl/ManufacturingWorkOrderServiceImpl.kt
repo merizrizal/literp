@@ -57,9 +57,10 @@ class ManufacturingWorkOrderServiceImpl(
         workOrderId: String,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: JsonArray
-    ): Future<JsonObject> = repository.startWorkOrder(workOrderId, idempotencyKey, actorSubject, organizationId, authorizedLocationIds.toScopeSet())
+    ): Future<JsonObject> = repository.startWorkOrder(workOrderId, idempotencyKey, actorSubject, actorIssuer, organizationId, authorizedLocationIds.toScopeSet())
         .mapWorkOrderFailures()
         .toVertxFuture()
 
@@ -78,9 +79,10 @@ class ManufacturingWorkOrderServiceImpl(
         payload: JsonObject,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: JsonArray
-    ): Future<JsonObject> = repository.cancelWorkOrder(workOrderId, payload, idempotencyKey, actorSubject, organizationId, authorizedLocationIds.toScopeSet())
+    ): Future<JsonObject> = repository.cancelWorkOrder(workOrderId, payload, idempotencyKey, actorSubject, actorIssuer, organizationId, authorizedLocationIds.toScopeSet())
         .mapWorkOrderFailures()
         .toVertxFuture()
 

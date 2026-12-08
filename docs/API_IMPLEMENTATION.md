@@ -140,7 +140,7 @@ It also exposes five utility routes outside `/api/v1`:
 - `POST /pos/orders/{salesOrderId}/receipts` — implemented human-only issuance with exact settlement, persisted order-location scope, immutable snapshot, durable replay and one API-issued receipt per order; original shift may be closed.
 - `POST /pos/receipts/{receiptId}/refunds` — implemented human-owner refund into an open matching-location/currency shift; payment/receipt caps, CASH availability and durable replay are enforced. Local ledger only, not external settlement.
 
-Registered API operations: `62` (57 implemented, including the four Task 05.5 work-order and production-run reads and the Task 05.5 Chunk 4 `planWorkOrder` command; 5 Task 05.5 work-order and production-run write placeholders return 501 NOT_IMPLEMENTED). Issuance and append-only refunds are enabled; reconciliation retains original CASH captures, including fully refunded payments, and subtracts CASH outflows by refund shift exactly once. Closed snapshots are not recalculated.
+Registered API operations: `62` (59 implemented, including the four Task 05.5 work-order and production-run reads, the Task 05.5 Chunk 4 `planWorkOrder` command, and the Task 05.5 Chunk 5 `startWorkOrder` and `cancelWorkOrder` commands; 3 Task 05.5 work-order and production-run write placeholders return 501 NOT_IMPLEMENTED). Issuance and append-only refunds are enabled; reconciliation retains original CASH captures, including fully refunded payments, and subtracts CASH outflows by refund shift exactly once. Closed snapshots are not recalculated.
 
 ## Database and Seed Data
 

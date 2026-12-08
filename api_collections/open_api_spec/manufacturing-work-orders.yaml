@@ -115,7 +115,7 @@ paths:
     post:
       tags: [Manufacturing Work Order]
       summary: Start a work order
-      description: Placeholder. Requires Idempotency-Key and accepts only an empty command body. Returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. No state changes.
+      description: Requires Idempotency-Key and accepts only an empty command body. Moves a PLANNED work order to IN_PROGRESS and sets its actual start once, after the pinned bill of material, finished product and location are rechecked. A pinned DEPRECATED bill of material is allowed. An IN_PROGRESS order returns its current state without a new event. The same key with the same request replays the saved 200 body. Writes one STARTED event and one command-ledger row; no stock, reservation, or payment row is written.
       operationId: startWorkOrder
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -126,14 +126,18 @@ paths:
             schema:
               $ref: '#/components/schemas/EmptyCommandRequest'
       responses:
+        '200':
+          $ref: '#/components/responses/WorkOrderOk'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
 
   /manufacturing/work-orders/{workOrderId}/complete:
     parameters:
@@ -167,7 +171,7 @@ paths:
     post:
       tags: [Manufacturing Work Order]
       summary: Cancel a work order
-      description: Placeholder. Requires Idempotency-Key and a nonblank reason. Returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. No cancellation is recorded.
+      description: Requires Idempotency-Key and a nonblank reason of at most 500 characters. Cancels a PLANNED or IN_PROGRESS work order that has no production run, records the reason and the cancelling actor, sets zero actual quantity and an actual end, and keeps any actual start. An order with a production run, a COMPLETED order, and a legacy order return 409. The same key with the same reason replays the saved 200 body; a changed reason returns 409. Writes one CANCELLED event and one command-ledger row; no stock, reservation, or payment row is written.
       operationId: cancelWorkOrder
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -178,14 +182,18 @@ paths:
             schema:
               $ref: '#/components/schemas/CancelWorkOrderRequest'
       responses:
+        '200':
+          $ref: '#/components/responses/WorkOrderOk'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
 
   /manufacturing/work-orders/{workOrderId}/runs:
     parameters:

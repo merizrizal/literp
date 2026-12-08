@@ -9,9 +9,9 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.serviceproxy.ServiceBinder;
 
 /**
- * Work-order and production-run service. The four reads are implemented in Task 05.5 Chunk 3, and
- * planWorkOrder in Chunk 4.
- * The six command methods are explicit failures until their chunks implement them; they never
+ * Work-order and production-run service. The four reads are implemented in Task 05.5 Chunk 3,
+ * planWorkOrder in Chunk 4, and startWorkOrder and cancelWorkOrder in Chunk 5.
+ * The three remaining command methods are explicit failures until their chunks implement them; they never
  * return a success-shaped result. Every method receives the trusted location grant as a JsonArray.
  */
 @ProxyGen
@@ -44,6 +44,7 @@ public interface ManufacturingWorkOrderService {
         String workOrderId,
         String idempotencyKey,
         String actorSubject,
+        String actorIssuer,
         String organizationId,
         JsonArray authorizedLocationIds
     );
@@ -61,6 +62,7 @@ public interface ManufacturingWorkOrderService {
         JsonObject payload,
         String idempotencyKey,
         String actorSubject,
+        String actorIssuer,
         String organizationId,
         JsonArray authorizedLocationIds
     );

@@ -10,12 +10,12 @@ import io.vertx.rxjava3.ext.web.openapi.router.RouterBuilder
 import io.vertx.serviceproxy.ServiceException
 
 /**
- * Task 05.5 Chunk 4 work-order handler. The four reads call the service proxy with the trusted
- * location grant set stored by [ManufacturingScopeHandler]. planWorkOrder calls the proxy with the
- * trusted principal subject, issuer, organization, and grant set. The other five writes remain
- * placeholders: they return 501 NOT_IMPLEMENTED only after the checks that run before this handler,
- * and make no service call. No success-shaped response is returned, and no path, body, or principal
- * value is echoed.
+ * Task 05.5 Chunk 5 work-order handler. The four reads call the service proxy with the trusted
+ * location grant set stored by [ManufacturingScopeHandler]. planWorkOrder, startWorkOrder and
+ * cancelWorkOrder call the proxy with the trusted principal subject, issuer, organization, and grant set.
+ * The other three writes remain placeholders: they return 501 NOT_IMPLEMENTED only after the checks that
+ * run before this handler, and make no service call. No success-shaped response is returned for them, and
+ * no path, body, or principal value is echoed.
  */
 class ManufacturingWorkOrderHandler(
     private val manufacturingWorkOrderService: ManufacturingWorkOrderService
@@ -92,11 +92,77 @@ class ManufacturingWorkOrderHandler(
             }
     }
 
-    fun startWorkOrder(context: RoutingContext) = respondNotImplemented(context)
+    fun startWorkOrder(context: RoutingContext) {
+        val principal = authenticatedPrincipal(context) ?: return
+        val idempotencyKey = idempotencyKeyHeader(context) ?: return
+        val workOrderId = workOrderIdPath(context) ?: return
+        // The start command accepts only an absent body or an empty object (EmptyCommandRequest).
+        if ((requestBody(context)?.size() ?: 0) > 0) {
+            putErrorResponse(context, 400, "Start accepts no body fields")
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
+
+        manufacturingWorkOrderService.startWorkOrder(
+            workOrderId,
+            idempotencyKey,
+            principal.subject,
+            principal.issuer,
+            principal.organizationId,
+            JsonArray(authorizedLocationIds.toList())
+        )
+            .onSuccess { result -> putSuccessResponse(context, 200, result) }
+            .onFailure { error -> putWorkOrderWriteFailure(context, error, "Failed to start work order") }
+    }
 
     fun completeWorkOrder(context: RoutingContext) = respondNotImplemented(context)
 
-    fun cancelWorkOrder(context: RoutingContext) = respondNotImplemented(context)
+    fun cancelWorkOrder(context: RoutingContext) {
+        val principal = authenticatedPrincipal(context) ?: return
+        val idempotencyKey = idempotencyKeyHeader(context) ?: return
+        val workOrderId = workOrderIdPath(context) ?: return
+        val payload = requestBody(context)
+        if (payload == null) {
+            putErrorResponse(context, 400, "Request body must be a JSON object")
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
+
+        manufacturingWorkOrderService.cancelWorkOrder(
+            workOrderId,
+            payload,
+            idempotencyKey,
+            principal.subject,
+            principal.issuer,
+            principal.organizationId,
+            JsonArray(authorizedLocationIds.toList())
+        )
+            .onSuccess { result -> putSuccessResponse(context, 200, result) }
+            .onFailure { error -> putWorkOrderWriteFailure(context, error, "Failed to cancel work order") }
+    }
+
+    /** Returns the trimmed Idempotency-Key, or writes a 400 and returns null when it is missing or too long. */
+    private fun idempotencyKeyHeader(context: RoutingContext): String? {
+        val key = context.request().getHeader("Idempotency-Key")?.trim()
+        if (key.isNullOrEmpty()) {
+            putErrorResponse(context, 400, "Idempotency-Key is required")
+            return null
+        }
+        if (key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            putErrorResponse(context, 400, "Idempotency-Key must be 1 to $MAX_IDEMPOTENCY_KEY_LENGTH characters")
+            return null
+        }
+        return key
+    }
+
+    private fun workOrderIdPath(context: RoutingContext): String? {
+        val workOrderId = context.pathParam("workOrderId")?.trim()
+        if (workOrderId.isNullOrEmpty()) {
+            putErrorResponse(context, 400, "workOrderId is required")
+            return null
+        }
+        return workOrderId
+    }
 
     fun listProductionRuns(context: RoutingContext) {
         val workOrderId = context.pathParam("workOrderId")?.trim()

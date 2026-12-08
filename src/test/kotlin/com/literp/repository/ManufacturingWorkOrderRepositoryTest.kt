@@ -42,6 +42,10 @@ class ManufacturingWorkOrderRepositoryTest {
         const val PLAN_ACTOR = "task055-plan-actor"
         const val PLAN_START = "2027-02-01T08:00:00Z"
         const val PLAN_END = "2027-02-02T08:00:00Z"
+        const val START_OP = "startWorkOrder"
+        const val CANCEL_OP = "cancelWorkOrder"
+        const val STARTED_EVENT = "STARTED"
+        const val CANCELLED_EVENT = "CANCELLED"
     }
 
     @BeforeAll
@@ -227,9 +231,7 @@ class ManufacturingWorkOrderRepositoryTest {
     fun commandStubsFailExplicitlyAndNeverReturnSuccess() {
         val grant = setOf(seed.locationId)
         val payload = JsonObject()
-        assertFailsWith<ManufacturingWorkOrderNotImplemented> { repository.startWorkOrder(fixtureSet.inProgressWorkOrderId, "key", "subject", "org", grant).blockingGet() }
         assertFailsWith<ManufacturingWorkOrderNotImplemented> { repository.completeWorkOrder(fixtureSet.inProgressWorkOrderId, "key", "subject", "org", grant).blockingGet() }
-        assertFailsWith<ManufacturingWorkOrderNotImplemented> { repository.cancelWorkOrder(fixtureSet.inProgressWorkOrderId, payload, "key", "subject", "org", grant).blockingGet() }
         assertFailsWith<ManufacturingWorkOrderNotImplemented> { repository.startProductionRun(fixtureSet.inProgressWorkOrderId, "key", "subject", "org", grant).blockingGet() }
         assertFailsWith<ManufacturingWorkOrderNotImplemented> {
             repository.completeProductionRun(fixtureSet.inProgressWorkOrderId, fixtureSet.firstRunId, payload, "key", "subject", "org", grant).blockingGet()
@@ -575,6 +577,529 @@ class ManufacturingWorkOrderRepositoryTest {
 
         val after = tables.associateWith { scalarLong("SELECT COUNT(*) FROM $it") }
         assertEquals(before, after, "Planning must not write any stock, reservation, or payment row")
+    }
+
+    // Task 05.5 Chunk 5: startWorkOrder and cancelWorkOrder. Each test plans its own order in the confirmed database.
+
+    @Test
+    fun startMovesAPlannedOrderToInProgressWithOneStartedEventAndOneLedgerRow() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "start-subject-$suffix"
+        val issuer = "start-issuer-$suffix"
+        val key = "start-key-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+
+        val started = startResponse(workOrderId, key, subject, issuer)
+
+        assertEquals("IN_PROGRESS", started.getString("status"))
+        assertTrue(started.getString("actualStart") != null, "actualStart must be set by the start")
+        assertNull(started.getValue("actualEnd"))
+        assertEquals(subject, started.getString("startedBySubject"))
+        assertEquals(issuer, started.getString("startedByIssuer"))
+        assertEquals(1L, eventCount(workOrderId, STARTED_EVENT))
+        assertEquals("PLANNED", eventFromStatus(workOrderId, STARTED_EVENT))
+        assertEquals(1L, commandRowsForKey(key))
+        assertEquals(200, ledgerResponseStatus(START_OP, key))
+    }
+
+    @Test
+    fun startReplayWithTheSameKeyReturnsTheSavedStateAndWritesNothingNew() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "start-replay-$suffix"
+        val issuer = "start-replay-issuer-$suffix"
+        val key = "start-replay-key-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+
+        val first = startResponse(workOrderId, key, subject, issuer)
+        val second = startResponse(workOrderId, key, subject, issuer)
+
+        assertEquals(first.getString("workOrderId"), second.getString("workOrderId"))
+        assertEquals("IN_PROGRESS", second.getString("status"))
+        assertEquals(first.getString("actualStart"), second.getString("actualStart"))
+        assertEquals(1L, eventCount(workOrderId, STARTED_EVENT))
+        assertEquals(1L, commandRowsForKey(key))
+    }
+
+    @Test
+    fun startOnAnInProgressOrderWithANewKeyReturnsTheCurrentStateWithoutANewEvent() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "start-current-$suffix"
+        val issuer = "start-current-issuer-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+        val first = startResponse(workOrderId, "start-current-a-$suffix", subject, issuer)
+        val newKey = "start-current-b-$suffix"
+
+        val again = startResponse(workOrderId, newKey, subject, issuer)
+
+        assertEquals("IN_PROGRESS", again.getString("status"))
+        assertEquals(first.getString("actualStart"), again.getString("actualStart"))
+        assertEquals(1L, eventCount(workOrderId, STARTED_EVENT))
+        assertEquals(1L, commandRowsForKey(newKey))
+        assertEquals(200, ledgerResponseStatus(START_OP, newKey))
+    }
+
+    @Test
+    fun startSameKeyFromAnotherSubjectOrIssuerIsASeparateScope() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val key = "start-scope-key-$suffix"
+        val subjectA = "start-scope-a-$suffix"
+        val subjectB = "start-scope-b-$suffix"
+        val issuerA = "start-scope-issuer-a-$suffix"
+        val issuerB = "start-scope-issuer-b-$suffix"
+        val workOrderId = plannedOrder(suffix, subjectA, issuerA)
+
+        val original = startResponse(workOrderId, key, subjectA, issuerA)
+        val otherSubject = startResponse(workOrderId, key, subjectB, issuerA)
+        val otherIssuer = startResponse(workOrderId, key, subjectA, issuerB)
+
+        assertEquals(original.getString("actualStart"), otherSubject.getString("actualStart"))
+        assertEquals(original.getString("actualStart"), otherIssuer.getString("actualStart"))
+        assertEquals(3L, commandRowsForKey(key), "The same key in another scope must claim its own ledger row")
+        assertEquals(1L, eventCount(workOrderId, STARTED_EVENT))
+    }
+
+    @Test
+    fun startOnAPinnedDeprecatedBillOfMaterialSucceeds() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "start-dep-$suffix"
+        val issuer = "start-dep-issuer-$suffix"
+        val (_, bomId) = createActiveBom(suffix, "sdep")
+        val workOrderId = plannedOrder(suffix, subject, issuer, bomId)
+        ManufacturingBomRepository(activePool)
+            .deprecateBillOfMaterial(bomId, "start-dep-retire-$suffix", PLAN_ACTOR, PLAN_ORG)
+            .blockingGet()
+
+        val started = startResponse(workOrderId, "start-dep-key-$suffix", subject, issuer)
+
+        assertEquals("DEPRECATED", bomStatus(bomId))
+        assertEquals("IN_PROGRESS", started.getString("status"))
+        assertEquals(bomId, started.getString("bomId"))
+    }
+
+    @Test
+    fun startRefusesAnInactiveProductAndLeavesTheOrderUnchanged() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "start-prod-$suffix"
+        val issuer = "start-prod-issuer-$suffix"
+        val (productId, bomId) = createActiveBom(suffix, "sprod")
+        val workOrderId = plannedOrder(suffix, subject, issuer, bomId)
+        val key = "start-prod-key-$suffix"
+        activePool.preparedQuery("UPDATE product SET active = false WHERE product_id = $1")
+            .rxExecute(Tuple.of(productId)).blockingGet()
+        val before = workOrderState(workOrderId)
+
+        try {
+            assertFailsWith<ManufacturingWorkOrderConflict> { startResponse(workOrderId, key, subject, issuer) }
+            assertEquals(before, workOrderState(workOrderId))
+            assertEquals(0L, commandRowsForKey(key))
+        } finally {
+            activePool.preparedQuery("UPDATE product SET active = true WHERE product_id = $1")
+                .rxExecute(Tuple.of(productId)).blockingGet()
+        }
+    }
+
+    @Test
+    fun grantedReadOfAnInactiveLocationStillWorksStartIsRefusedAndCancelIsAllowed() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "inactive-loc-$suffix"
+        val issuer = "inactive-loc-issuer-$suffix"
+        val location = createLocation("SL-$suffix", "PRODUCTION", true)
+        val workOrderId = planResponse(
+            seed.bomId, location, "2.000", PLAN_START, PLAN_END, "inactive-loc-plan-$suffix", subject, issuer
+        ).getString("workOrderId")
+        val grant = setOf(location)
+        activePool.preparedQuery("UPDATE location SET is_active = false WHERE location_id = $1")
+            .rxExecute(Tuple.of(location)).blockingGet()
+
+        try {
+            assertEquals("PLANNED", repository.getWorkOrder(workOrderId, grant).blockingGet().getString("status"))
+            val before = workOrderState(workOrderId)
+            assertFailsWith<ManufacturingWorkOrderConflict> {
+                startResponse(workOrderId, "inactive-loc-start-$suffix", subject, issuer, grant)
+            }
+            assertEquals(before, workOrderState(workOrderId))
+            val cancelled = cancelResponse(workOrderId, "Location closed", "inactive-loc-cancel-$suffix", subject, issuer, grant)
+            assertEquals("CANCELLED", cancelled.getString("status"))
+        } finally {
+            activePool.preparedQuery("UPDATE location SET is_active = true WHERE location_id = $1")
+                .rxExecute(Tuple.of(location)).blockingGet()
+        }
+    }
+
+    @Test
+    fun startRefusesAPlannedOrderWhosePinnedSnapshotNoLongerMatchesItsBillOfMaterial() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "start-corrupt-$suffix"
+        val issuer = "start-corrupt-issuer-$suffix"
+        val planned = planResponse(
+            seed.bomId, seed.locationId, "10.000", PLAN_START, PLAN_END, "start-corrupt-plan-$suffix", subject, issuer
+        )
+        val workOrderId = planned.getString("workOrderId")
+        // Test-only tamper of one test-created order's pinned snapshot. work_order has no immutability trigger.
+        val tampered = planned.getJsonObject("executionSnapshot").copy()
+        tampered.getJsonArray("components").getJsonObject(0).put("quantityPerUnit", "99.000")
+        activePool.preparedQuery("UPDATE work_order SET execution_snapshot = $1::json WHERE work_order_id = $2")
+            .rxExecute(Tuple.from(listOf(tampered.encode(), workOrderId))).blockingGet()
+        val before = workOrderState(workOrderId)
+        val key = "start-corrupt-key-$suffix"
+
+        assertFailsWith<ManufacturingWorkOrderConflict> { startResponse(workOrderId, key, subject, issuer) }
+
+        assertEquals(before, workOrderState(workOrderId))
+        assertEquals(0L, commandRowsForKey(key))
+    }
+
+    @Test
+    fun cancelMovesAPlannedOrderToCancelledWithTheReasonAndNoActualStart() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "cancel-planned-$suffix"
+        val issuer = "cancel-planned-issuer-$suffix"
+        val key = "cancel-planned-key-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+
+        val cancelled = cancelResponse(workOrderId, "  Customer withdrew the order  ", key, subject, issuer)
+
+        assertEquals("CANCELLED", cancelled.getString("status"))
+        assertDecimal(BigDecimal("0.000"), cancelled.getBigDecimal("actualQuantity"))
+        assertNull(cancelled.getValue("actualStart"))
+        assertTrue(cancelled.getString("actualEnd") != null, "actualEnd must be recorded")
+        assertEquals("Customer withdrew the order", cancelled.getString("cancellationReason"))
+        assertEquals(subject, cancelled.getString("cancelledBySubject"))
+        assertEquals(issuer, cancelled.getString("cancelledByIssuer"))
+        assertEquals(1L, eventCount(workOrderId, CANCELLED_EVENT))
+        assertEquals("PLANNED", eventFromStatus(workOrderId, CANCELLED_EVENT))
+        assertEquals(200, ledgerResponseStatus(CANCEL_OP, key))
+    }
+
+    @Test
+    fun cancelOfAnInProgressOrderWithoutARunKeepsItsActualStart() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "cancel-progress-$suffix"
+        val issuer = "cancel-progress-issuer-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+        val started = startResponse(workOrderId, "cancel-progress-start-$suffix", subject, issuer)
+
+        val cancelled = cancelResponse(workOrderId, "Line down", "cancel-progress-key-$suffix", subject, issuer)
+
+        assertEquals("CANCELLED", cancelled.getString("status"))
+        assertEquals(started.getString("actualStart"), cancelled.getString("actualStart"))
+        assertTrue(cancelled.getString("actualEnd") != null, "actualEnd must be recorded")
+        assertEquals("IN_PROGRESS", eventFromStatus(workOrderId, CANCELLED_EVENT))
+    }
+
+    @Test
+    fun cancelReplayWithTheSameKeyReturnsTheSavedStateAndAChangedReasonConflicts() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "cancel-replay-$suffix"
+        val issuer = "cancel-replay-issuer-$suffix"
+        val key = "cancel-replay-key-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+
+        val first = cancelResponse(workOrderId, "Duplicate order", key, subject, issuer)
+        val replay = cancelResponse(workOrderId, "Duplicate order", key, subject, issuer)
+
+        assertEquals(first.getString("actualEnd"), replay.getString("actualEnd"))
+        assertEquals("CANCELLED", replay.getString("status"))
+        assertFailsWith<ManufacturingWorkOrderConflict> { cancelResponse(workOrderId, "Another reason", key, subject, issuer) }
+        assertEquals(1L, eventCount(workOrderId, CANCELLED_EVENT))
+        assertEquals(1L, commandRowsForKey(key))
+    }
+
+    @Test
+    fun cancelOnACancelledOrderConflictsWithADifferentReasonAndNoOpsWithTheSameReason() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "cancel-noop-$suffix"
+        val issuer = "cancel-noop-issuer-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+        cancelResponse(workOrderId, "Reason one", "cancel-noop-a-$suffix", subject, issuer)
+        val before = workOrderState(workOrderId)
+
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            cancelResponse(workOrderId, "Reason two", "cancel-noop-b-$suffix", subject, issuer)
+        }
+        assertEquals(before, workOrderState(workOrderId))
+        assertEquals(0L, commandRowsForKey("cancel-noop-b-$suffix"))
+
+        val same = cancelResponse(workOrderId, "Reason one", "cancel-noop-c-$suffix", subject, issuer)
+
+        assertEquals("CANCELLED", same.getString("status"))
+        assertEquals(before, workOrderState(workOrderId))
+        assertEquals(1L, eventCount(workOrderId, CANCELLED_EVENT))
+        assertEquals(1L, commandRowsForKey("cancel-noop-c-$suffix"))
+        assertEquals(200, ledgerResponseStatus(CANCEL_OP, "cancel-noop-c-$suffix"))
+    }
+
+    @Test
+    fun startAfterCancelConflictsAndChangesNothing() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "start-after-cancel-$suffix"
+        val issuer = "start-after-cancel-issuer-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+        cancelResponse(workOrderId, "Withdrawn", "start-after-cancel-a-$suffix", subject, issuer)
+        val before = workOrderState(workOrderId)
+
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            startResponse(workOrderId, "start-after-cancel-b-$suffix", subject, issuer)
+        }
+
+        assertEquals(before, workOrderState(workOrderId))
+        assertEquals(0L, commandRowsForKey("start-after-cancel-b-$suffix"))
+    }
+
+    @Test
+    fun cancelOfAnOrderWithAProductionRunConflictsAndChangesNothing() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "cancel-run-$suffix"
+        val issuer = "cancel-run-issuer-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+        insertTestRun(workOrderId)
+        val before = workOrderState(workOrderId)
+        val key = "cancel-run-key-$suffix"
+
+        assertFailsWith<ManufacturingWorkOrderConflict> { cancelResponse(workOrderId, "Has a run", key, subject, issuer) }
+
+        assertEquals(before, workOrderState(workOrderId))
+        assertEquals(0L, commandRowsForKey(key))
+        assertEquals(0L, eventCount(workOrderId, CANCELLED_EVENT))
+    }
+
+    @Test
+    fun legacyOrdersRefuseStartAndCancelWithoutWritingAnything() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val legacy = seed.legacyWorkOrderId
+        val before = workOrderState(legacy)
+        val startKey = "legacy-start-$suffix"
+        val cancelKey = "legacy-cancel-$suffix"
+
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            startResponse(legacy, startKey, "legacy-subject-$suffix", "legacy-issuer-$suffix")
+        }
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            cancelResponse(legacy, "Legacy cancel", cancelKey, "legacy-subject-$suffix", "legacy-issuer-$suffix")
+        }
+
+        assertEquals(before, workOrderState(legacy))
+        assertEquals(0L, commandRowsForKey(startKey))
+        assertEquals(0L, commandRowsForKey(cancelKey))
+    }
+
+    @Test
+    fun startAndCancelOutsideTheGrantAreNotFoundAndAnEmptyGrantIsForbidden() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "grant-$suffix"
+        val issuer = "grant-issuer-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+        val outside = setOf(seed.otherLocationId)
+
+        assertFailsWith<ManufacturingWorkOrderNotFound> {
+            startResponse(workOrderId, "grant-start-$suffix", subject, issuer, outside)
+        }
+        assertFailsWith<ManufacturingWorkOrderNotFound> {
+            cancelResponse(workOrderId, "Outside", "grant-cancel-$suffix", subject, issuer, outside)
+        }
+        assertFailsWith<ManufacturingWorkOrderForbidden> {
+            startResponse(workOrderId, "grant-start-empty-$suffix", subject, issuer, emptySet())
+        }
+        assertFailsWith<ManufacturingWorkOrderForbidden> {
+            cancelResponse(workOrderId, "Empty grant", "grant-cancel-empty-$suffix", subject, issuer, emptySet())
+        }
+
+        assertEquals("PLANNED", workOrderState(workOrderId)["status"])
+        assertEquals(0L, commandRowsForKey("grant-start-$suffix"))
+        assertEquals(0L, commandRowsForKey("grant-cancel-$suffix"))
+    }
+
+    @Test
+    fun invalidStartAndCancelInputIsRefusedBeforeAnyWrite() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "invalid-$suffix"
+        val issuer = "invalid-issuer-$suffix"
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+        val grant = setOf(seed.locationId)
+        val keys = (1..6).map { "invalid-$it-$suffix" }
+
+        assertFailsWith<ManufacturingWorkOrderValidation> { cancelResponse(workOrderId, "   ", keys[0], subject, issuer) }
+        assertFailsWith<ManufacturingWorkOrderValidation> { cancelResponse(workOrderId, "r".repeat(501), keys[1], subject, issuer) }
+        assertFailsWith<ManufacturingWorkOrderValidation> {
+            repository.cancelWorkOrder(
+                workOrderId, JsonObject().put("reason", "ok").put("status", "CANCELLED"), keys[2], subject, issuer, PLAN_ORG, grant
+            ).blockingGet()
+        }
+        assertFailsWith<ManufacturingWorkOrderValidation> {
+            repository.cancelWorkOrder(workOrderId, JsonObject(), keys[3], subject, issuer, PLAN_ORG, grant).blockingGet()
+        }
+        assertFailsWith<ManufacturingWorkOrderValidation> {
+            repository.startWorkOrder("not-a-uuid", keys[4], subject, issuer, PLAN_ORG, grant).blockingGet()
+        }
+        assertFailsWith<ManufacturingWorkOrderValidation> {
+            repository.startWorkOrder(workOrderId, "   ", subject, issuer, PLAN_ORG, grant).blockingGet()
+        }
+        assertFailsWith<ManufacturingWorkOrderValidation> {
+            repository.startWorkOrder(workOrderId, "k".repeat(129), subject, issuer, PLAN_ORG, grant).blockingGet()
+        }
+
+        assertEquals("PLANNED", workOrderState(workOrderId)["status"])
+        keys.forEach { key -> assertEquals(0L, commandRowsForKey(key), "No command key may survive $key") }
+    }
+
+    @Test
+    fun startFailureAfterTheOrderUpdateRollsBackTheOrderEventAndLedger() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val injectedSubject = "task055-inject-start"
+        val issuer = "start-injected-issuer-$suffix"
+        val key = "start-injected-key-$suffix"
+        val workOrderId = plannedOrder(suffix, "start-injected-owner-$suffix", issuer)
+        val before = workOrderState(workOrderId)
+
+        // Test-only failure injection: a BEFORE INSERT trigger on work_order_event fails the event write after the
+        // order UPDATE. It is created and dropped in this disposable database.
+        activePool.query(
+            """
+            CREATE OR REPLACE FUNCTION task055_transition_inject_failure() RETURNS trigger LANGUAGE plpgsql AS ${'$'}${'$'}
+            BEGIN
+                IF NEW.actor_subject = 'task055-inject-start' THEN
+                    RAISE EXCEPTION 'task055 injected transition failure';
+                END IF;
+                RETURN NEW;
+            END;
+            ${'$'}${'$'}
+            """.trimIndent()
+        ).rxExecute().blockingGet()
+        activePool.query(
+            "CREATE TRIGGER task055_transition_inject_failure BEFORE INSERT ON work_order_event " +
+                "FOR EACH ROW EXECUTE FUNCTION task055_transition_inject_failure()"
+        ).rxExecute().blockingGet()
+        try {
+            val error = assertFailsWith<Throwable> { startResponse(workOrderId, key, injectedSubject, issuer) }
+            assertFalse(error is ManufacturingWorkOrderConflict, "An internal failure must not be reported as a conflict")
+            assertTrue(
+                generateSequence(error) { it.cause }.any { it.message?.contains("task055 injected transition failure") == true },
+                "The injected failure must be the cause: ${error.message}"
+            )
+            assertEquals(before, workOrderState(workOrderId))
+            assertEquals(0L, commandRowsForKey(key))
+            assertEquals(0L, scalarLong("SELECT COUNT(*) FROM work_order_event WHERE actor_subject = $1", injectedSubject))
+        } finally {
+            activePool.query("DROP TRIGGER IF EXISTS task055_transition_inject_failure ON work_order_event").rxExecute().blockingGet()
+            activePool.query("DROP FUNCTION IF EXISTS task055_transition_inject_failure()").rxExecute().blockingGet()
+        }
+    }
+
+    @Test
+    fun startAndCancelWriteNoStockReservationOrPaymentRows() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "stock-$suffix"
+        val issuer = "stock-issuer-$suffix"
+        val startedOrder = plannedOrder(suffix, subject, issuer)
+        val cancelledOrder = plannedOrder("$suffix-b", subject, issuer)
+        val tables = listOf(
+            "inventory_movement", "inventory_reservation", "payment", "receipt",
+            "pos_payment_context", "pos_receipt_refund"
+        )
+        val before = tables.associateWith { scalarLong("SELECT COUNT(*) FROM $it") }
+
+        startResponse(startedOrder, "stock-start-$suffix", subject, issuer)
+        cancelResponse(cancelledOrder, "No stock", "stock-cancel-$suffix", subject, issuer)
+
+        val after = tables.associateWith { scalarLong("SELECT COUNT(*) FROM $it") }
+        assertEquals(before, after, "Start and cancel must not write any stock, reservation, or payment row")
+    }
+
+    /** Plans one order at the seed location with the seed BOM, or with the given BOM. */
+    private fun plannedOrder(suffix: String, subject: String, issuer: String, bomId: String = seed.bomId): String =
+        planResponse(
+            bomId, seed.locationId, "10.000", PLAN_START, PLAN_END, "plan-for-$suffix-${UUID.randomUUID()}", subject, issuer
+        ).getString("workOrderId")
+
+    private fun startResponse(
+        workOrderId: String,
+        key: String,
+        subject: String,
+        issuer: String,
+        grant: Set<String> = setOf(seed.locationId)
+    ): JsonObject = repository.startWorkOrder(workOrderId, key, subject, issuer, PLAN_ORG, grant).blockingGet()
+
+    private fun cancelResponse(
+        workOrderId: String,
+        reason: String,
+        key: String,
+        subject: String,
+        issuer: String,
+        grant: Set<String> = setOf(seed.locationId)
+    ): JsonObject = repository.cancelWorkOrder(
+        workOrderId, JsonObject().put("reason", reason), key, subject, issuer, PLAN_ORG, grant
+    ).blockingGet()
+
+    private fun assertConfirmedDatabase() {
+        ManufacturingWorkOrderReadFixtures.assertCurrentDatabase(
+            activePool,
+            requireNotNull(ManufacturingWorkOrderReadFixtures.disposableDatabaseName())
+        )
+    }
+
+    private fun eventCount(workOrderId: String, eventType: String): Long = scalarLong(
+        "SELECT COUNT(*) FROM work_order_event WHERE work_order_id = $1 AND event_type = $2",
+        workOrderId,
+        eventType
+    )
+
+    private fun eventFromStatus(workOrderId: String, eventType: String): String? =
+        activePool.preparedQuery(
+            "SELECT from_status::text AS from_status FROM work_order_event WHERE work_order_id = $1 AND event_type = $2"
+        ).rxExecute(Tuple.from(listOf(workOrderId, eventType))).blockingGet().first().getString("from_status")
+
+    private fun commandRowsForKey(key: String): Long =
+        scalarLong("SELECT COUNT(*) FROM manufacturing_command_ledger WHERE idempotency_key = $1", key)
+
+    private fun ledgerResponseStatus(operationId: String, key: String): Int? =
+        activePool.preparedQuery(
+            "SELECT response_status FROM manufacturing_command_ledger WHERE operation_id = $1 AND idempotency_key = $2"
+        ).rxExecute(Tuple.from(listOf(operationId, key))).blockingGet().first().getInteger("response_status")
+
+    /** The columns a start or cancel may change, read as text so that every nullable value compares exactly. */
+    private fun workOrderState(workOrderId: String): Map<String, String?> {
+        val row = activePool.preparedQuery(
+            "SELECT status::text AS status, actual_start::text AS actual_start, actual_end::text AS actual_end, " +
+                "actual_quantity::text AS actual_quantity, cancellation_reason, started_by_subject, started_by_issuer, " +
+                "cancelled_by_subject, cancelled_by_issuer FROM work_order WHERE work_order_id = $1"
+        ).rxExecute(Tuple.of(workOrderId)).blockingGet().first()
+        return listOf(
+            "status", "actual_start", "actual_end", "actual_quantity", "cancellation_reason",
+            "started_by_subject", "started_by_issuer", "cancelled_by_subject", "cancelled_by_issuer"
+        ).associateWith { row.getString(it) }
+    }
+
+    /** Test-only run row for a test-created order. The Chunk 3 fixture helper is private, so the same columns are written here. */
+    private fun insertTestRun(workOrderId: String) {
+        activePool.preparedQuery(
+            """
+            INSERT INTO production_run (run_id, work_order_id, run_date, operator_id, material_consumed,
+                output_quantity, scrap_quantity, status, created_at, updated_at, api_contract_version,
+                started_at, completed_at, started_by_subject, started_by_issuer, completed_by_subject, completed_by_issuer)
+            VALUES ($1, $2, CURRENT_DATE, NULL, NULL, 0, 0, 'IN_PROGRESS'::run_status,
+                timezone('utc', now()), timezone('utc', now()), 1,
+                timezone('utc', now()), NULL, 'task055-run-starter', 'task055-run-issuer', NULL, NULL)
+            """.trimIndent()
+        ).rxExecute(Tuple.from(listOf(UUID.randomUUID().toString(), workOrderId))).blockingGet()
     }
 
     private fun planSuffix(): String = UUID.randomUUID().toString().replace("-", "").take(8).uppercase()
