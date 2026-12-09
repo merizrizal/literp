@@ -720,6 +720,43 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
+    fun quantitiesAreReturnedAsJsonNumberTokensNotQuotedStrings() {
+        val fixtures = readFixtures()
+        val location = fixtures.seed.locationId
+        val path = startedOrderPath("wire-shape", fixtures.seed.bomId, location)
+        val runId = startedRunId(path, "wire-shape", location)
+        val completed = completeRun(
+            path,
+            runId,
+            "wire-shape-result-${UUID.randomUUID()}",
+            JsonObject().put("outputQuantity", "8.000").put("scrapQuantity", "2.000"),
+            location
+        )
+        assertEquals(200, completed.status, completed.rawBody)
+        val readAuth = readerAuth(setOf(location))
+
+        // The raw text is inspected, so a quoted string cannot be hidden by JSON parsing. The scale is not asserted.
+        fun assertNumberToken(raw: String, field: String, expected: String) {
+            assertFalse(Regex("\"$field\"\\s*:\\s*\"").containsMatchIn(raw), "$field must not be a quoted string: $raw")
+            val token = Regex("\"$field\"\\s*:\\s*(-?[0-9][0-9.eE+-]*)").find(raw)?.groupValues?.get(1)
+            assertTrue(token != null, "$field must be a JSON number token: $raw")
+            assertDecimal(expected, BigDecimal(token))
+        }
+
+        val order = http.request("GET", path, null, readAuth)
+        assertEquals(200, order.status, order.rawBody)
+        assertNumberToken(order.rawBody, "plannedQuantity", "10")
+        assertNumberToken(order.rawBody, "goodOutput", "8")
+        assertNumberToken(order.rawBody, "scrapOutput", "2")
+        assertNumberToken(order.rawBody, "attemptedOutput", "10")
+
+        val run = http.request("GET", "$path/runs/$runId", null, readAuth)
+        assertEquals(200, run.status, run.rawBody)
+        assertNumberToken(run.rawBody, "outputQuantity", "8")
+        assertNumberToken(run.rawBody, "scrapQuantity", "2")
+    }
+
+    @Test
     fun completionRouterRefusesBodyFieldsForeignPairsAndOutOfGrantRequestsAndLeavesTheRunOpen() {
         val fixtures = readFixtures()
         val location = fixtures.seed.locationId

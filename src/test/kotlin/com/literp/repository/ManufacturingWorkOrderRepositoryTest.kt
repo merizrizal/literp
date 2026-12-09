@@ -1099,6 +1099,8 @@ class ManufacturingWorkOrderRepositoryTest {
         refuse(planPayload(seed.bomId, seed.locationId, "0", PLAN_START, PLAN_END))
         refuse(planPayload(seed.bomId, seed.locationId, "0.000", PLAN_START, PLAN_END))
         refuse(planPayload(seed.bomId, seed.locationId, "1.0005", PLAN_START, PLAN_END))
+        refuse(planPayload(seed.bomId, seed.locationId, "007", PLAN_START, PLAN_END))
+        refuse(planPayload(seed.bomId, seed.locationId, "01.5", PLAN_START, PLAN_END))
         refuse(planPayload(seed.bomId, seed.locationId, "1000000000", PLAN_START, PLAN_END))
         refuse(planPayload(seed.bomId, seed.locationId, "abc", PLAN_START, PLAN_END))
         refuse(planPayload(seed.bomId, seed.locationId, "10.000", PLAN_START, PLAN_END).put("plannedQuantity", 10))

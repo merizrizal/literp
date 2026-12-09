@@ -252,7 +252,7 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         val text = raw as? String ?: throw ManufacturingWorkOrderValidation("plannedQuantity must be a JSON string")
         if (!PLANNED_QUANTITY_PATTERN.matches(text)) {
             throw ManufacturingWorkOrderValidation(
-                "plannedQuantity must have at most 9 whole digits and at most 3 fractional digits"
+                "plannedQuantity must have at most 9 whole digits and at most 3 fractional digits, without leading zeros"
             )
         }
         val quantity = BigDecimal(text)
@@ -1602,7 +1602,7 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         const val OPEN_RUN_INDEX_NAME = "uq_production_run_one_open_per_work_order"
         const val RUN_OPEN_MESSAGE = "A production run is already open for this work order"
         val PLAN_REQUEST_FIELDS = setOf("bomId", "locationId", "plannedQuantity", "plannedStart", "plannedEnd", "notes")
-        val PLANNED_QUANTITY_PATTERN = Regex("^[0-9]{1,9}(\\.[0-9]{1,3})?$")
+        val PLANNED_QUANTITY_PATTERN = Regex("^(0|[1-9][0-9]{0,8})(\\.[0-9]{1,3})?$")
 
         const val GRAPH_LOCK_QUERY = """
             SELECT pg_advisory_xact_lock(hashtextextended('literp.bill_of_material.graph', 0))::text AS graph_lock

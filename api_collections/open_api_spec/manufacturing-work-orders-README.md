@@ -266,6 +266,10 @@ principal eligibility: `principalKind` must be `HUMAN` and `operator` must be
   positive sum. The pattern in the schema enforces the scale; the planning command
   enforces positivity and the range before any SQL. The completion command enforces the
   output and scrap rules before any SQL write.
+- Wire form of quantities (accepted by the maintainer, 2026-12-09): quantities are sent
+  as JSON strings in the `DecimalQuantity` pattern and are returned as JSON numbers. Values
+  have at most 12 significant digits (9 whole, 3 fractional), so they round-trip through a
+  double. The scale and trailing zeros of a number in a response are not part of the contract.
 - Timestamps are RFC 3339 with an explicit offset and are normalized to UTC.
   `plannedEnd` must be strictly after `plannedStart`; equal times are refused.
 - `cancelWorkOrder` requires a nonblank `reason` of at most 500 characters.
