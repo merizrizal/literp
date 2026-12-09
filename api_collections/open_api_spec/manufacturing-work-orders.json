@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Literp Manufacturing Work Order API",
-    "description": "Organization-wide work-order and production-run operations.\nThis contract publishes ten operations. In Task 05.5 Chunk 3 the four read operations\n(listWorkOrders, getWorkOrder, listProductionRuns, getProductionRun) return scoped data after\nbearer authentication, exact capability, and location-grant checks. Read results are restricted\nin SQL to the caller's authorized production locations, and a missing or out-of-scope resource\nreturns 404. In Task 05.5 Chunk 4 planWorkOrder is implemented: after the same checks it creates one\nPLANNED work order from an ACTIVE bill of material, with one event and one command-ledger row, and returns 201.\nIn Task 05.5 Chunk 5 startWorkOrder and cancelWorkOrder are implemented. In Task 05.5 Chunk 6\nstartProductionRun is implemented: after the same checks and human-operator eligibility it opens the one\nIN_PROGRESS run of an IN_PROGRESS work order, with one STARTED run event and one command-ledger row, and returns 201.\nThe other two write operations (completeWorkOrder and completeProductionRun) remain placeholders: they return\n501 NOT_IMPLEMENTED only after those checks, persist nothing, reserve no command key, and return no success response.\n",
+    "description": "Organization-wide work-order and production-run operations.\nThis contract publishes ten operations. In Task 05.5 Chunk 3 the four read operations\n(listWorkOrders, getWorkOrder, listProductionRuns, getProductionRun) return scoped data after\nbearer authentication, exact capability, and location-grant checks. Read results are restricted\nin SQL to the caller's authorized production locations, and a missing or out-of-scope resource\nreturns 404. In Task 05.5 Chunk 4 planWorkOrder is implemented: after the same checks it creates one\nPLANNED work order from an ACTIVE bill of material, with one event and one command-ledger row, and returns 201.\nIn Task 05.5 Chunk 5 startWorkOrder and cancelWorkOrder are implemented. In Task 05.5 Chunk 6\nstartProductionRun is implemented: after the same checks and human-operator eligibility it opens the one\nIN_PROGRESS run of an IN_PROGRESS work order, with one STARTED run event and one command-ledger row, and returns 201.\nIn Task 05.5 Chunk 7 completeProductionRun and completeWorkOrder are implemented: after the same checks they\nrecord the observed good and scrap output of one IN_PROGRESS run and close it, and they close an IN_PROGRESS work\norder that has at least one completed run and no open run. Each returns 200. No write operation returns 501.\n",
     "version": "0.0.1"
   },
   "servers": [
@@ -241,7 +241,7 @@
           "Manufacturing Work Order"
         ],
         "summary": "Complete a work order",
-        "description": "Placeholder. Requires Idempotency-Key and accepts only an empty command body. Returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. No state changes and no actual quantity is recorded.",
+        "description": "Restricted to authorized human or service principals with the work-order complete capability. Requires Idempotency-Key and accepts only an absent body or an empty object. Closes an IN_PROGRESS work order that has at least one COMPLETED run and no open run. Its actual quantity is the sum of the completed good output, and its actual end is the completion time. The completer is recorded separately from the starter. The same key with the same request replays the saved 200 body. A COMPLETED order repeats with its current state and writes no event. A PLANNED or CANCELLED order, a legacy order, an order with no completed run, an order with an open run, and a total above the quantity capacity return 409. A work order outside the caller's locations returns 404. Writes one work-order event and one command-ledger row; no stock, reservation, or payment row is written.",
         "operationId": "completeWorkOrder",
         "parameters": [
           {
@@ -259,6 +259,9 @@
           }
         },
         "responses": {
+          "200": {
+            "$ref": "#/components/responses/WorkOrderOk"
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -268,8 +271,11 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
+          "404": {
+            "$ref": "#/components/responses/ResourceNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -492,7 +498,7 @@
           "Manufacturing Production Run"
         ],
         "summary": "Complete a production run",
-        "description": "Placeholder. Restricted to human principals with operator status. Requires Idempotency-Key and the good and scrap output quantities. Returns 501 NOT_IMPLEMENTED after authentication, capability, eligibility, and location-grant checks. No result is recorded.",
+        "description": "Restricted to human principals with operator status. Requires Idempotency-Key and a body with exactly outputQuantity and scrapQuantity, each a JSON string in the DecimalQuantity pattern. A zero attempted total is refused. Records the observed good and scrap output of one IN_PROGRESS run and closes it. The result is immutable. The same key with the same request replays the saved 200 body. An identical completed result under a new key returns the run with no event. A different result returns 409. A parent work order that is not IN_PROGRESS, a legacy record, and a total above the quantity capacity return 409. A work-order and run pair that do not match, and a work order outside the caller's locations, return 404. Writes one COMPLETED run event and one command-ledger row; no stock, reservation, or payment row is written.",
         "operationId": "completeProductionRun",
         "parameters": [
           {
@@ -510,6 +516,9 @@
           }
         },
         "responses": {
+          "200": {
+            "$ref": "#/components/responses/ProductionRunOk"
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -519,8 +528,11 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
-          "501": {
-            "$ref": "#/components/responses/NotImplemented"
+          "404": {
+            "$ref": "#/components/responses/ResourceNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -592,7 +604,7 @@
       },
       "DecimalQuantity": {
         "type": "string",
-        "description": "Exact decimal quantity sent as a JSON string with at most three fractional digits, through 999999999.999. Planned quantity must be strictly positive. Output and scrap quantities must be nonnegative with a strictly positive sum. The handler enforces the positivity and sum rules when the operations are implemented.",
+        "description": "Exact decimal quantity sent as a JSON string with at most three fractional digits, through 999999999.999. Planned quantity must be strictly positive. Output and scrap quantities must be nonnegative with a strictly positive sum. The repository enforces the positivity and sum rules.",
         "pattern": "^(0|[1-9][0-9]{0,8})(\\.[0-9]{1,3})?$",
         "example": "12.500"
       },
@@ -1072,22 +1084,6 @@
               "error": "Forbidden",
               "errorCode": "FORBIDDEN",
               "status": 403,
-              "errorId": "550e8400-e29b-41d4-a716-446655440000"
-            }
-          }
-        }
-      },
-      "NotImplemented": {
-        "description": "The operation is a Task 05.5 Chunk 1 placeholder. This response follows authentication, capability, eligibility, and grant checks, performs no write, and exposes no resource data.",
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/ErrorResponse"
-            },
-            "example": {
-              "error": "Manufacturing work-order operation is not implemented",
-              "errorCode": "NOT_IMPLEMENTED",
-              "status": 501,
               "errorId": "550e8400-e29b-41d4-a716-446655440000"
             }
           }

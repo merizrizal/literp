@@ -24,17 +24,15 @@ class ManufacturingWorkOrderNotFound(message: String) : RuntimeException(message
 
 class ManufacturingWorkOrderValidation(message: String) : IllegalArgumentException(message)
 
-class ManufacturingWorkOrderNotImplemented(message: String) : UnsupportedOperationException(message)
-
 class ManufacturingWorkOrderForbidden(message: String) : RuntimeException(message)
 
 class ManufacturingWorkOrderConflict(message: String) : IllegalStateException(message)
 
 /**
- * Task 05.5 Chunk 6 repository. The four reads are scoped in SQL by the work-order location.
- * `planWorkOrder`, `startWorkOrder`, `cancelWorkOrder`, and `startProductionRun` are implemented here; the other
- * two commands (`completeWorkOrder` and `completeProductionRun`) are explicit failures and never report success.
- * Client values are bound as parameters; sort columns come only from allowlist constants.
+ * Task 05.5 Chunk 7 repository. The four reads are scoped in SQL by the work-order location. All six commands are
+ * implemented here: `planWorkOrder`, `startWorkOrder`, `cancelWorkOrder`, `startProductionRun`,
+ * `completeProductionRun` and `completeWorkOrder`. Client values are bound as parameters; sort columns come only
+ * from allowlist constants.
  */
 class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, ManufacturingWorkOrderRepository::class.java) {
 
@@ -661,13 +659,104 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
             .flatMap { readWorkOrder(connection, workOrderId) }
     }
 
+    /**
+     * Closes one IN_PROGRESS work order that has at least one COMPLETED run and no open run (G7-D option A). Lock order:
+     * the scoped work-order row, then the command claim, then the aggregate under that row lock, then the guarded
+     * work-order UPDATE and the event. No graph lock and no BOM, product or location row is taken, because completion
+     * reads none of them (ADS line 190). Every writer of an existing work order locks that row first, so no cycle is
+     * possible. The order differs from start, cancel and run start by design. A COMPLETED order repeats with its current
+     * state and writes no event. The handler refuses any body field before this call.
+     */
     fun completeWorkOrder(
         workOrderId: String,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: Set<String>
-    ): Single<JsonObject> = notImplemented("completeWorkOrder")
+    ): Single<JsonObject> = Single.defer {
+        val normalizedWorkOrderId = requiredUuid(workOrderId, "workOrderId").lowercase()
+        val normalizedKey = requiredIdempotencyKey(idempotencyKey)
+        val subject = requiredTrustedValue(actorSubject, "actorSubject")
+        val issuer = requiredTrustedValue(actorIssuer, "actorIssuer")
+        val organization = requiredTrustedValue(organizationId, "organizationId")
+        requireGrants(authorizedLocationIds)
+        val fingerprint = commandFingerprint(COMPLETE_WORK_ORDER_OPERATION_ID, "")
+
+        inTransaction { connection ->
+            lockScopedWorkOrder(connection, normalizedWorkOrderId, authorizedLocationIds)
+                .flatMap { workOrder ->
+                    claimCommand(
+                        connection, organization, subject, issuer, COMPLETE_WORK_ORDER_OPERATION_ID,
+                        normalizedWorkOrderId, normalizedKey, fingerprint
+                    ).flatMap { command ->
+                        val storedResponse = command.responsePayload
+                        if (storedResponse != null) {
+                            Single.just(storedResponse)
+                        } else {
+                            completeWorkOrderTransition(connection, workOrder, subject, issuer, organization, command.commandId)
+                                .flatMap { response -> storeCommandResponse(connection, command.commandId, 200, response) }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun completeWorkOrderTransition(
+        connection: SqlConnection,
+        workOrder: Row,
+        subject: String,
+        issuer: String,
+        organization: String,
+        commandId: String
+    ): Single<JsonObject> {
+        val workOrderId = workOrder.getString("work_order_id")
+        val status = workOrder.getString("work_order_status")
+        return when {
+            workOrder.getInteger("api_contract_version") == null ->
+                Single.error<JsonObject>(ManufacturingWorkOrderConflict(LEGACY_RECORD_MESSAGE))
+            status == COMPLETED_STATUS -> readWorkOrder(connection, workOrderId)
+            status != IN_PROGRESS_STATUS ->
+                Single.error<JsonObject>(ManufacturingWorkOrderConflict(WORK_ORDER_STATE_MESSAGE))
+            else ->
+                requireNoOpenRun(connection, workOrderId)
+                    .flatMap { requireCompletedRun(connection, workOrderId) }
+                    .flatMap { completedOutputTotal(connection, workOrderId) }
+                    .flatMap { total -> requireWithinCapacity(total) }
+                    .flatMap { total -> updateWorkOrderToCompleted(connection, workOrderId, total, subject, issuer) }
+                    .flatMap {
+                        insertTransitionEvent(
+                            connection, workOrderId, COMPLETED_EVENT_TYPE, IN_PROGRESS_STATUS, COMPLETED_STATUS,
+                            organization, subject, issuer, commandId, null
+                        )
+                    }
+                    .flatMap { readWorkOrder(connection, workOrderId) }
+        }
+    }
+
+    private fun requireCompletedRun(connection: SqlConnection, workOrderId: String): Single<Unit> =
+        connection.preparedQuery(COUNT_COMPLETED_RUNS_QUERY)
+            .rxExecute(Tuple.of(workOrderId))
+            .flatMap { rows ->
+                if (rows.first().getLong("total") == 0L) {
+                    Single.error<Unit>(ManufacturingWorkOrderConflict(NO_COMPLETED_RUN_MESSAGE))
+                } else {
+                    Single.just(Unit)
+                }
+            }
+
+    /** A guarded UPDATE that does not match exactly one row means the order changed under the lock. */
+    private fun updateWorkOrderToCompleted(
+        connection: SqlConnection,
+        workOrderId: String,
+        total: BigDecimal,
+        subject: String,
+        issuer: String
+    ): Single<Unit> =
+        connection.preparedQuery(UPDATE_WORK_ORDER_COMPLETED_QUERY)
+            // The NUMERIC total is bound as BigDecimal, as the planned quantity is.
+            .rxExecute(Tuple.from(listOf(workOrderId, total, subject, issuer)))
+            .flatMap { result -> requireOneRow(result.rowCount()) }
 
     /**
      * Cancels a PLANNED or IN_PROGRESS work order that has no production run. It uses the same lock order as
@@ -1050,18 +1139,204 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         return false
     }
 
+    /** Decimal results of one run completion, normalised to scale 3. The canonical form feeds the fingerprint. */
+    private data class RunQuantities(val output: BigDecimal, val scrap: BigDecimal) {
+        fun canonical(): String = output.toPlainString() + FIELD_SEPARATOR + scrap.toPlainString()
+    }
+
+    /**
+     * Records the observed output and scrap of one IN_PROGRESS run and closes it. Lock order (G7-D option A): the
+     * scoped work-order row, then the command claim, then the run row matched on run_id and work_order_id. No graph
+     * lock and no BOM, product or location row is taken. Completion reads no BOM definition and no product or location
+     * row, and ADS line 190 allows closing already-started work after a reference is deactivated. Every writer of an
+     * existing work order locks the work-order row first, and no transaction holds a run lock while it waits for a
+     * graph, product or location lock, so no cycle is possible. This order differs from start, cancel and run start by
+     * design. The run-pair existence check runs under the work-order lock and before the claim, so a replay for a run
+     * of another work order is refused with 404 and returns no foreign data. A saved response replays before any state
+     * check. An identical completed result is a no-op with no event.
+     */
     fun completeProductionRun(
         workOrderId: String,
         runId: String,
         payload: JsonObject,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: Set<String>
-    ): Single<JsonObject> = notImplemented("completeProductionRun")
+    ): Single<JsonObject> = Single.defer {
+        val normalizedWorkOrderId = requiredUuid(workOrderId, "workOrderId").lowercase()
+        val normalizedRunId = requiredUuid(runId, "runId").lowercase()
+        val normalizedKey = requiredIdempotencyKey(idempotencyKey)
+        val subject = requiredTrustedValue(actorSubject, "actorSubject")
+        val issuer = requiredTrustedValue(actorIssuer, "actorIssuer")
+        val organization = requiredTrustedValue(organizationId, "organizationId")
+        requireGrants(authorizedLocationIds)
+        val quantities = parseRunResultRequest(payload)
+        val fingerprint = commandFingerprint(COMPLETE_RUN_OPERATION_ID, quantities.canonical())
 
-    private fun notImplemented(operationId: String): Single<JsonObject> =
-        Single.error(ManufacturingWorkOrderNotImplemented("$operationId is not implemented in Task 05.5 Chunk 3"))
+        inTransaction { connection ->
+            lockScopedWorkOrder(connection, normalizedWorkOrderId, authorizedLocationIds)
+                .flatMap { workOrder ->
+                    requireRunOfWorkOrder(connection, normalizedWorkOrderId, normalizedRunId)
+                        .flatMap {
+                            claimCommand(
+                                connection, organization, subject, issuer, COMPLETE_RUN_OPERATION_ID, normalizedRunId,
+                                normalizedKey, fingerprint
+                            )
+                        }
+                        .flatMap { command ->
+                            val storedResponse = command.responsePayload
+                            if (storedResponse != null) {
+                                Single.just(storedResponse)
+                            } else {
+                                lockRunForCompletion(connection, normalizedWorkOrderId, normalizedRunId)
+                                    .flatMap { run ->
+                                        completeRunTransition(
+                                            connection, workOrder, run, quantities, subject, issuer, organization,
+                                            command.commandId
+                                        )
+                                    }
+                                    .flatMap { response -> storeCommandResponse(connection, command.commandId, 200, response) }
+                            }
+                        }
+                }
+        }
+    }
+
+    /**
+     * The body must contain exactly outputQuantity and scrapQuantity, each a JSON string that matches the published
+     * DecimalQuantity pattern. JSON numbers, extra or missing fields, and a zero attempted total are refused. The
+     * refusal writes nothing and echoes no body value.
+     */
+    private fun parseRunResultRequest(payload: JsonObject): RunQuantities {
+        if (payload.size() != 2 || !payload.containsKey(OUTPUT_QUANTITY_FIELD) || !payload.containsKey(SCRAP_QUANTITY_FIELD)) {
+            throw ManufacturingWorkOrderValidation(RUN_RESULT_FIELDS_MESSAGE)
+        }
+        val output = requiredResultQuantity(payload, OUTPUT_QUANTITY_FIELD)
+        val scrap = requiredResultQuantity(payload, SCRAP_QUANTITY_FIELD)
+        if (output.signum() == 0 && scrap.signum() == 0) {
+            throw ManufacturingWorkOrderValidation(RUN_RESULT_TOTAL_MESSAGE)
+        }
+        return RunQuantities(output, scrap)
+    }
+
+    private fun requiredResultQuantity(payload: JsonObject, field: String): BigDecimal {
+        val text = payload.getValue(field) as? String ?: throw ManufacturingWorkOrderValidation(RUN_RESULT_QUANTITY_MESSAGE)
+        if (!DECIMAL_QUANTITY_PATTERN.matches(text)) {
+            throw ManufacturingWorkOrderValidation(RUN_RESULT_QUANTITY_MESSAGE)
+        }
+        return BigDecimal(text).setScale(3)
+    }
+
+    /** Confirms, without a lock, that the run belongs to the work order. The caller already holds the work-order lock. */
+    private fun requireRunOfWorkOrder(connection: SqlConnection, workOrderId: String, runId: String): Single<Unit> =
+        connection.preparedQuery(COUNT_RUN_OF_WORK_ORDER_QUERY)
+            .rxExecute(Tuple.of(runId, workOrderId))
+            .flatMap { rows ->
+                if (rows.first().getLong("total") == 0L) {
+                    Single.error<Unit>(ManufacturingWorkOrderNotFound(RUN_NOT_FOUND_MESSAGE))
+                } else {
+                    Single.just(Unit)
+                }
+            }
+
+    /** Locks the run row for update, matched on both run_id and work_order_id. A missing pair is not found. */
+    private fun lockRunForCompletion(connection: SqlConnection, workOrderId: String, runId: String): Single<Row> =
+        connection.preparedQuery(LOCK_PRODUCTION_RUN_QUERY)
+            .rxExecute(Tuple.of(runId, workOrderId))
+            .flatMap { rows ->
+                if (rows.size() == 0) {
+                    Single.error<Row>(ManufacturingWorkOrderNotFound(RUN_NOT_FOUND_MESSAGE))
+                } else {
+                    Single.just(rows.first())
+                }
+            }
+
+    private fun completeRunTransition(
+        connection: SqlConnection,
+        workOrder: Row,
+        run: Row,
+        quantities: RunQuantities,
+        subject: String,
+        issuer: String,
+        organization: String,
+        commandId: String
+    ): Single<JsonObject> {
+        val workOrderId = workOrder.getString("work_order_id")
+        val runId = run.getString("run_id")
+        val status = run.getString("run_status")
+        return when {
+            workOrder.getInteger("api_contract_version") == null || run.getInteger("api_contract_version") == null ->
+                Single.error<JsonObject>(ManufacturingWorkOrderConflict(LEGACY_RECORD_MESSAGE))
+            status == COMPLETED_STATUS ->
+                // An identical completed result is a no-op with no write. Different quantities are a conflict.
+                if (sameRunResult(run, quantities)) {
+                    readRun(connection, runId)
+                } else {
+                    Single.error<JsonObject>(ManufacturingWorkOrderConflict(RUN_RESULT_CONFLICT_MESSAGE))
+                }
+            status == IN_PROGRESS_STATUS && workOrder.getString("work_order_status") != IN_PROGRESS_STATUS ->
+                Single.error<JsonObject>(ManufacturingWorkOrderConflict(WORK_ORDER_STATE_MESSAGE))
+            status == IN_PROGRESS_STATUS ->
+                completedOutputTotal(connection, workOrderId)
+                    .flatMap { completed -> requireWithinCapacity(completed.add(quantities.output)) }
+                    .flatMap { updateRunToCompleted(connection, runId, quantities, subject, issuer) }
+                    .flatMap { insertRunCompletedEvent(connection, runId, organization, subject, issuer, commandId) }
+                    .flatMap { readRun(connection, runId) }
+            else -> Single.error<JsonObject>(ManufacturingWorkOrderConflict(RUN_STATE_MESSAGE))
+        }
+    }
+
+    private fun sameRunResult(run: Row, quantities: RunQuantities): Boolean =
+        run.getBigDecimal("output_quantity").setScale(3).compareTo(quantities.output) == 0 &&
+            run.getBigDecimal("scrap_quantity").setScale(3).compareTo(quantities.scrap) == 0
+
+    /** Sum of the good output of COMPLETED runs of one work order, at scale 3. Open and cancelled runs add nothing. */
+    private fun completedOutputTotal(connection: SqlConnection, workOrderId: String): Single<BigDecimal> =
+        connection.preparedQuery(SUM_COMPLETED_OUTPUT_QUERY)
+            .rxExecute(Tuple.of(workOrderId))
+            .map { rows -> rows.first().getBigDecimal("total_output").setScale(3) }
+
+    /** The NUMERIC(12,3) capacity of the good-output total. A total above it is refused before any write. */
+    private fun requireWithinCapacity(total: BigDecimal): Single<BigDecimal> =
+        if (total > MAX_WORK_ORDER_QUANTITY) {
+            Single.error<BigDecimal>(ManufacturingWorkOrderConflict(RESULT_CAPACITY_MESSAGE))
+        } else {
+            Single.just(total)
+        }
+
+    private fun updateRunToCompleted(
+        connection: SqlConnection,
+        runId: String,
+        quantities: RunQuantities,
+        subject: String,
+        issuer: String
+    ): Single<Unit> =
+        connection.preparedQuery(UPDATE_RUN_COMPLETED_QUERY)
+            // The NUMERIC parameters are bound as BigDecimal. The SQL client does not coerce a String to a numeric type.
+            .rxExecute(Tuple.from(listOf(runId, quantities.output, quantities.scrap, subject, issuer)))
+            .flatMap { result -> requireOneRunRow(result.rowCount()) }
+
+    private fun insertRunCompletedEvent(
+        connection: SqlConnection,
+        runId: String,
+        organization: String,
+        subject: String,
+        issuer: String,
+        commandId: String
+    ): Single<Unit> =
+        connection.preparedQuery(INSERT_RUN_COMPLETED_EVENT_QUERY)
+            .rxExecute(Tuple.from(listOf(UUID.randomUUID().toString(), runId, organization, subject, issuer, commandId)))
+            .flatMap { result -> requireOneRunRow(result.rowCount()) }
+
+    /** A guarded run UPDATE or event insert that does not match exactly one row means the run changed under the lock. */
+    private fun requireOneRunRow(rowCount: Int): Single<Unit> =
+        if (rowCount == 1) {
+            Single.just(Unit)
+        } else {
+            Single.error<Unit>(ManufacturingWorkOrderConflict(RUN_STATE_MESSAGE))
+        }
 
     private fun listRuns(
         parentId: String,
@@ -1309,6 +1584,21 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
         const val PINNED_DEFINITION_MESSAGE = "Pinned bill of material does not match the work-order snapshot"
         const val PINNED_BILL_OF_MATERIAL_STATUS_MESSAGE = "Pinned bill of material is not ACTIVE or DEPRECATED"
         const val START_RUN_OPERATION_ID = "startProductionRun"
+        const val COMPLETE_RUN_OPERATION_ID = "completeProductionRun"
+        const val COMPLETE_WORK_ORDER_OPERATION_ID = "completeWorkOrder"
+        const val COMPLETED_EVENT_TYPE = "COMPLETED"
+        const val OUTPUT_QUANTITY_FIELD = "outputQuantity"
+        const val SCRAP_QUANTITY_FIELD = "scrapQuantity"
+        const val RUN_RESULT_FIELDS_MESSAGE = "Complete run accepts only outputQuantity and scrapQuantity"
+        const val RUN_RESULT_QUANTITY_MESSAGE =
+            "outputQuantity and scrapQuantity must be JSON strings of at most 9 whole digits and 3 fractional digits, without leading zeros"
+        const val RUN_RESULT_TOTAL_MESSAGE = "outputQuantity plus scrapQuantity must be greater than zero"
+        const val RUN_RESULT_CONFLICT_MESSAGE = "Production run already has different recorded results"
+        const val RUN_STATE_MESSAGE = "Production run is not in a state that allows this command"
+        const val NO_COMPLETED_RUN_MESSAGE = "Work order needs at least one completed production run"
+        const val RESULT_CAPACITY_MESSAGE = "Completed output exceeds the work-order quantity capacity"
+        val DECIMAL_QUANTITY_PATTERN = Regex("^(0|[1-9][0-9]{0,8})(\\.[0-9]{1,3})?$")
+        val MAX_WORK_ORDER_QUANTITY: BigDecimal = BigDecimal("999999999.999")
         const val OPEN_RUN_INDEX_NAME = "uq_production_run_one_open_per_work_order"
         const val RUN_OPEN_MESSAGE = "A production run is already open for this work order"
         val PLAN_REQUEST_FIELDS = setOf("bomId", "locationId", "plannedQuantity", "plannedStart", "plannedEnd", "notes")
@@ -1466,6 +1756,64 @@ class ManufacturingWorkOrderRepository(pool: Pool) : BaseRepository(pool, Manufa
                 actor_subject, actor_issuer, command_id, cancellation_reason, created_at
             )
             VALUES ($1, $2, 'STARTED', NULL, 'IN_PROGRESS'::run_status, $3, $4, $5, $6, NULL, NOW())
+        """
+
+        const val COUNT_RUN_OF_WORK_ORDER_QUERY = """
+            SELECT COUNT(*) AS total FROM production_run WHERE run_id = $1 AND work_order_id = $2
+        """
+
+        const val LOCK_PRODUCTION_RUN_QUERY = """
+            SELECT run_id, work_order_id, status::text AS run_status, output_quantity, scrap_quantity,
+                   api_contract_version
+            FROM production_run
+            WHERE run_id = $1 AND work_order_id = $2
+            FOR UPDATE
+        """
+
+        const val SUM_COMPLETED_OUTPUT_QUERY = """
+            SELECT COALESCE(SUM(output_quantity), 0) AS total_output
+            FROM production_run
+            WHERE work_order_id = $1 AND status = 'COMPLETED'::run_status
+        """
+
+        const val COUNT_COMPLETED_RUNS_QUERY = """
+            SELECT COUNT(*) AS total FROM production_run
+            WHERE work_order_id = $1 AND status = 'COMPLETED'::run_status
+        """
+
+        /** The run is closed only while IN_PROGRESS. Quantities are stored as text cast to NUMERIC(12,3). */
+        const val UPDATE_RUN_COMPLETED_QUERY = """
+            UPDATE production_run
+            SET status = 'COMPLETED'::run_status,
+                output_quantity = $2::numeric,
+                scrap_quantity = $3::numeric,
+                completed_at = timezone('utc', now()),
+                completed_by_subject = $4,
+                completed_by_issuer = $5,
+                updated_at = timezone('utc', now())
+            WHERE run_id = $1
+              AND status = 'IN_PROGRESS'::run_status
+        """
+
+        const val INSERT_RUN_COMPLETED_EVENT_QUERY = """
+            INSERT INTO production_run_event (
+                event_id, run_id, event_type, from_status, to_status, organization_id,
+                actor_subject, actor_issuer, command_id, cancellation_reason, created_at
+            )
+            VALUES ($1, $2, 'COMPLETED', 'IN_PROGRESS'::run_status, 'COMPLETED'::run_status, $3, $4, $5, $6, NULL, NOW())
+        """
+
+        /** The work order is closed only while IN_PROGRESS. actual_end is the completion time; there is no completed_at column. */
+        const val UPDATE_WORK_ORDER_COMPLETED_QUERY = """
+            UPDATE work_order
+            SET status = 'COMPLETED'::work_order_status,
+                actual_quantity = $2::numeric,
+                actual_end = timezone('utc', now()),
+                completed_by_subject = $3,
+                completed_by_issuer = $4,
+                updated_at = timezone('utc', now())
+            WHERE work_order_id = $1
+              AND status = 'IN_PROGRESS'::work_order_status
         """
 
         const val MAX_PAGE_SIZE = 100

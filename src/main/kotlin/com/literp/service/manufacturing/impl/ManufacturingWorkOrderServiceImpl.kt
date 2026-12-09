@@ -3,7 +3,6 @@ package com.literp.service.manufacturing.impl
 import com.literp.repository.ManufacturingWorkOrderConflict
 import com.literp.repository.ManufacturingWorkOrderForbidden
 import com.literp.repository.ManufacturingWorkOrderNotFound
-import com.literp.repository.ManufacturingWorkOrderNotImplemented
 import com.literp.repository.ManufacturingWorkOrderRepository
 import com.literp.repository.ManufacturingWorkOrderValidation
 import com.literp.service.manufacturing.ManufacturingWorkOrderService
@@ -68,9 +67,17 @@ class ManufacturingWorkOrderServiceImpl(
         workOrderId: String,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: JsonArray
-    ): Future<JsonObject> = repository.completeWorkOrder(workOrderId, idempotencyKey, actorSubject, organizationId, authorizedLocationIds.toScopeSet())
+    ): Future<JsonObject> = repository.completeWorkOrder(
+        workOrderId,
+        idempotencyKey,
+        actorSubject,
+        actorIssuer,
+        organizationId,
+        authorizedLocationIds.toScopeSet()
+    )
         .mapWorkOrderFailures()
         .toVertxFuture()
 
@@ -126,6 +133,7 @@ class ManufacturingWorkOrderServiceImpl(
         payload: JsonObject,
         idempotencyKey: String,
         actorSubject: String,
+        actorIssuer: String,
         organizationId: String,
         authorizedLocationIds: JsonArray
     ): Future<JsonObject> = repository.completeProductionRun(
@@ -134,6 +142,7 @@ class ManufacturingWorkOrderServiceImpl(
         payload,
         idempotencyKey,
         actorSubject,
+        actorIssuer,
         organizationId,
         authorizedLocationIds.toScopeSet()
     )
@@ -150,7 +159,6 @@ class ManufacturingWorkOrderServiceImpl(
         is ManufacturingWorkOrderValidation -> ServiceException(400, message)
         is ManufacturingWorkOrderForbidden -> ServiceException(403, message)
         is ManufacturingWorkOrderConflict -> ServiceException(409, message)
-        is ManufacturingWorkOrderNotImplemented -> ServiceException(501, message)
         else -> this
     }
 }

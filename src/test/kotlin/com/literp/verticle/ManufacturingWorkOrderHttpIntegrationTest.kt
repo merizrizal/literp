@@ -22,10 +22,9 @@ import kotlin.test.assertTrue
 import io.vertx.rxjava3.core.Vertx as RxVertx
 
 /**
- * Task 05.5 HTTP coverage. planWorkOrder (Chunk 4), startWorkOrder and cancelWorkOrder (Chunk 5), and
- * startProductionRun (Chunk 6) are the implemented commands. The other two writes, completeWorkOrder and
- * completeProductionRun, stay placeholders (501 after authentication, capability, eligibility and grant checks).
- * The four reads run through the production router and service proxy.
+ * Task 05.5 HTTP coverage. planWorkOrder (Chunk 4), startWorkOrder and cancelWorkOrder (Chunk 5), startProductionRun
+ * (Chunk 6), and completeProductionRun and completeWorkOrder (Chunk 7) are the six implemented commands. No write
+ * returns 501 for an authorized request. The four reads run through the production router and service proxy.
  * Database-backed read tests need the confirmed literp_task055_<UTC14> database in both
  * LITERP_TEST_PG_DATABASE and LITERP_PG_DATABASE (G3-B/G3-C). Without it they skip with a reason.
  */
@@ -97,11 +96,12 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
-    fun authorizedPrincipalsReceiveTheNotImplementedPlaceholderForWritesWithoutEchoingIdentifiers() {
-        endpoints().filter { it.operationId !in IMPLEMENTED_COMMANDS }.forEach { endpoint ->
+    fun everyWriteIsImplementedAndNoAuthorizedWriteReturnsNotImplemented() {
+        assertEquals(endpoints().map { it.operationId }.toSet(), IMPLEMENTED_COMMANDS, "All six writes must be implemented")
+        endpoints().forEach { endpoint ->
             val response = http.request(endpoint.method, endpoint.path, endpoint.body, endpoint.headers(authorized(endpoint)))
 
-            assertNotImplemented(endpoint, response)
+            assertFalse(response.status == 501, "Authorized ${endpoint.operationId} must not return 501: ${response.rawBody}")
         }
     }
 
@@ -148,9 +148,6 @@ class ManufacturingWorkOrderHttpIntegrationTest {
                 }
 
         }
-        // startProductionRun is implemented and has its own tests below. Only the completion placeholder remains here.
-        val complete = endpoints().first { it.operationId == "completeProductionRun" }
-        assertNotImplemented(complete, http.request(complete.method, complete.path, complete.body, complete.headers(authorized(complete))))
     }
 
     @Test
@@ -560,6 +557,156 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         HttpTestSupport.assertErrorEnvelope(requireNotNull(withFields.json), 400, ErrorCodes.VALIDATION_ERROR)
     }
 
+    @Test
+    fun completeRunAndCompleteOrderThroughTheRouterCloseTheOrderAndReplayTheSavedResponses() {
+        val fixtures = readFixtures()
+        val location = fixtures.seed.locationId
+        val path = startedOrderPath("router-close", fixtures.seed.bomId, location)
+        val runId = startedRunId(path, "router-close", location)
+        val runKey = "router-close-run-${UUID.randomUUID()}"
+        val runBody = JsonObject().put("outputQuantity", "8.000").put("scrapQuantity", "2.000")
+
+        val run = completeRun(path, runId, runKey, runBody, location)
+        assertEquals(200, run.status, run.rawBody)
+        val runData = requireNotNull(run.json).getJsonObject("data")
+        assertEquals("COMPLETED", runData.getString("status"))
+        assertEquals("API", runData.getString("recordOrigin"))
+        assertDecimal("8.000", runData.number("outputQuantity"))
+        assertDecimal("2.000", runData.number("scrapQuantity"))
+        assertDecimal("80.00", runData.number("yieldPercentage"))
+
+        val runReplay = completeRun(path, runId, runKey, runBody, location)
+        assertEquals(200, runReplay.status, runReplay.rawBody)
+        assertEquals(runData, requireNotNull(runReplay.json).getJsonObject("data"), "A replay returns the saved run")
+
+        val orderKey = "router-close-order-${UUID.randomUUID()}"
+        val order = completeOrder(path, orderKey, null, location)
+        assertEquals(200, order.status, order.rawBody)
+        val orderData = requireNotNull(order.json).getJsonObject("data")
+        assertEquals("COMPLETED", orderData.getString("status"))
+        assertDecimal("8.000", orderData.number("actualQuantity"))
+        assertTrue(orderData.getString("actualEnd") != null, "actualEnd is the completion time")
+
+        val orderReplay = completeOrder(path, orderKey, null, location)
+        assertEquals(200, orderReplay.status, orderReplay.rawBody)
+        assertEquals(orderData, requireNotNull(orderReplay.json).getJsonObject("data"))
+
+        // A closed order takes no new run.
+        val lateRun = http.request(
+            "POST",
+            "$path/runs",
+            null,
+            runAuth(location) + (IDEMPOTENCY_KEY_HEADER to "router-close-late-${UUID.randomUUID()}")
+        )
+        assertEquals(409, lateRun.status, lateRun.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(lateRun.json), 409, ErrorCodes.CONFLICT)
+    }
+
+    @Test
+    fun completionRouterRefusesBodyFieldsForeignPairsAndOutOfGrantRequestsAndLeavesTheRunOpen() {
+        val fixtures = readFixtures()
+        val location = fixtures.seed.locationId
+        val path = startedOrderPath("router-refuse", fixtures.seed.bomId, location)
+        val runId = startedRunId(path, "router-refuse", location)
+        val otherPath = startedOrderPath("router-refuse-other", fixtures.seed.bomId, location)
+        val validBody = JsonObject().put("outputQuantity", "8.000").put("scrapQuantity", "2.000")
+
+        val orderFields = completeOrder(path, "refuse-order-${UUID.randomUUID()}", JsonObject().put("operatorId", "someone"), location)
+        assertEquals(400, orderFields.status, orderFields.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(orderFields.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val numeric = completeRun(
+            path, runId, "refuse-number-${UUID.randomUUID()}",
+            JsonObject().put("outputQuantity", 8).put("scrapQuantity", "2"), location
+        )
+        assertEquals(400, numeric.status, numeric.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(numeric.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        val extra = completeRun(
+            path, runId, "refuse-extra-${UUID.randomUUID()}",
+            validBody.copy().put("completedBySubject", "someone"), location
+        )
+        assertEquals(400, extra.status, extra.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(extra.json), 400, ErrorCodes.VALIDATION_ERROR)
+
+        // A run of one order, addressed through another order, is not found, and the run identifier is not echoed.
+        val foreign = completeRun(otherPath, runId, "refuse-pair-${UUID.randomUUID()}", validBody, location)
+        assertEquals(404, foreign.status, foreign.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(foreign.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+        assertFalse(foreign.rawBody.contains(runId), "Not-found must not echo the run identifier")
+
+        // A principal that holds only another location cannot see or complete the order.
+        val outside = completeRun(path, runId, "refuse-grant-${UUID.randomUUID()}", validBody, fixtures.seed.otherLocationId)
+        assertEquals(404, outside.status, outside.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(outside.json), 404, ErrorCodes.RESOURCE_NOT_FOUND)
+
+        val run = http.request("GET", "$path/runs/$runId", null, readerAuth(setOf(location)))
+        assertEquals(200, run.status, run.rawBody)
+        assertEquals("IN_PROGRESS", requireNotNull(run.json).getJsonObject("data").getString("status"), "Every refusal leaves the run open")
+    }
+
+    /** Plans one order at the given location and starts it through the router. Returns the order path. */
+    private fun startedOrderPath(label: String, bomId: String, locationId: String): String {
+        val planned = http.request(
+            "POST",
+            WORK_ORDERS,
+            planRequestBody(bomId, locationId),
+            planAuth(setOf(locationId)) + (IDEMPOTENCY_KEY_HEADER to "$label-plan-${UUID.randomUUID()}")
+        )
+        assertEquals(201, planned.status, planned.rawBody)
+        val path = "$WORK_ORDERS/${requireNotNull(planned.json).getJsonObject("data").getString("workOrderId")}"
+        val started = http.request(
+            "POST",
+            "$path/start",
+            null,
+            commandAuth(START_CAPABILITY, locationId) + (IDEMPOTENCY_KEY_HEADER to "$label-start-${UUID.randomUUID()}")
+        )
+        assertEquals(200, started.status, started.rawBody)
+        return path
+    }
+
+    /** Opens one run on a started order through the router and returns its identifier. */
+    private fun startedRunId(path: String, label: String, locationId: String): String {
+        val run = http.request(
+            "POST",
+            "$path/runs",
+            null,
+            runAuth(locationId) + (IDEMPOTENCY_KEY_HEADER to "$label-run-${UUID.randomUUID()}")
+        )
+        assertEquals(201, run.status, run.rawBody)
+        return requireNotNull(run.json).getJsonObject("data").getString("runId")
+    }
+
+    private fun completeRun(path: String, runId: String, key: String, body: JsonObject?, locationId: String): HttpResult =
+        http.request(
+            "POST",
+            "$path/runs/$runId/complete",
+            body,
+            completeRunAuth(locationId) + (IDEMPOTENCY_KEY_HEADER to key)
+        )
+
+    private fun completeOrder(path: String, key: String, body: JsonObject?, locationId: String): HttpResult =
+        http.request(
+            "POST",
+            "$path/complete",
+            body,
+            completeOrderAuth(locationId) + (IDEMPOTENCY_KEY_HEADER to key)
+        )
+
+    private fun completeRunAuth(locationId: String): Map<String, String> = securityFixture.authorization(
+        capabilities = setOf(RUN_COMPLETE_CAPABILITY),
+        locationIds = setOf(locationId),
+        operator = true,
+        principalKind = "human"
+    )
+
+    private fun completeOrderAuth(locationId: String): Map<String, String> = securityFixture.authorization(
+        capabilities = setOf(WORK_ORDER_COMPLETE_CAPABILITY),
+        locationIds = setOf(locationId),
+        operator = false,
+        principalKind = "human"
+    )
+
     private fun runAuth(locationId: String): Map<String, String> = securityFixture.authorization(
         capabilities = setOf(RUN_START_CAPABILITY),
         locationIds = setOf(locationId),
@@ -573,16 +720,6 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         operator = false,
         principalKind = "human"
     )
-
-    private fun assertNotImplemented(endpoint: Endpoint, response: HttpResult) {
-        assertEquals(501, response.status, "Expected placeholder 501 for ${endpoint.operationId}: ${response.rawBody}")
-        val json = requireNotNull(response.json)
-        HttpTestSupport.assertErrorEnvelope(json, 501, NOT_IMPLEMENTED)
-        assertFalse(json.containsKey("data"), "Placeholder ${endpoint.operationId} must not return success data")
-        endpoint.pathIds.forEach { identifier ->
-            assertFalse(response.rawBody.contains(identifier), "Placeholder ${endpoint.operationId} must not echo $identifier")
-        }
-    }
 
     private fun authorized(endpoint: Endpoint): Map<String, String> = securityFixture.authorization(
         capabilities = setOf(endpoint.capability),
@@ -652,10 +789,7 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         .put("plannedStart", "2027-02-01T08:00:00Z")
         .put("plannedEnd", "2027-02-02T08:00:00Z")
 
-    /**
-     * Six write operations. planWorkOrder, startWorkOrder, cancelWorkOrder and startProductionRun are implemented;
-     * completeWorkOrder and completeProductionRun are the only 501 placeholders.
-     */
+    /** Six write operations. All six are implemented in Task 05.5 Chunk 7. */
     private fun endpoints(): List<Endpoint> {
         val workOrderId = UUID.randomUUID().toString()
         val runId = UUID.randomUUID().toString()
@@ -713,7 +847,6 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     private companion object {
-        const val NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
         const val IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
         const val IDEMPOTENCY_KEY_VALUE = "work-order-test-key-0001"
         const val WORK_ORDERS = "/api/v1/manufacturing/work-orders"
@@ -723,6 +856,11 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         const val START_CAPABILITY = "manufacturing.work-order.start"
         const val CANCEL_CAPABILITY = "manufacturing.work-order.cancel"
         const val RUN_START_CAPABILITY = "manufacturing.production-run.start"
-        val IMPLEMENTED_COMMANDS = setOf("planWorkOrder", "startWorkOrder", "cancelWorkOrder", "startProductionRun")
+        const val WORK_ORDER_COMPLETE_CAPABILITY = "manufacturing.work-order.complete"
+        const val RUN_COMPLETE_CAPABILITY = "manufacturing.production-run.complete"
+        val IMPLEMENTED_COMMANDS = setOf(
+            "planWorkOrder", "startWorkOrder", "cancelWorkOrder", "startProductionRun",
+            "completeWorkOrder", "completeProductionRun"
+        )
     }
 }

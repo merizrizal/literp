@@ -171,12 +171,12 @@ class ManufacturingWorkOrderContractTest {
             BrunoRequest("WorkOrder-Plan.bru", "planWorkOrder", "POST", WORK_ORDERS, WORK_ORDERS, Availability.COMMAND),
             BrunoRequest("WorkOrder-Get.bru", "getWorkOrder", "GET", WORK_ORDER.replace("{workOrderId}", "{{workOrderId}}"), WORK_ORDER, Availability.READ),
             BrunoRequest("WorkOrder-Start.bru", "startWorkOrder", "POST", "$WORK_ORDER/start".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/start", Availability.COMMAND, "200"),
-            BrunoRequest("WorkOrder-Complete.bru", "completeWorkOrder", "POST", "$WORK_ORDER/complete".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/complete", Availability.PLACEHOLDER),
+            BrunoRequest("WorkOrder-Complete.bru", "completeWorkOrder", "POST", "$WORK_ORDER/complete".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/complete", Availability.COMMAND, "200"),
             BrunoRequest("WorkOrder-Cancel.bru", "cancelWorkOrder", "POST", "$WORK_ORDER/cancel".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/cancel", Availability.COMMAND, "200"),
             BrunoRequest("ProductionRun-List.bru", "listProductionRuns", "GET", "$WORK_ORDER/runs".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/runs", Availability.READ),
             BrunoRequest("ProductionRun-Get.bru", "getProductionRun", "GET", RUN.replace("{workOrderId}", "{{workOrderId}}").replace("{runId}", "{{runId}}"), RUN, Availability.READ),
             BrunoRequest("ProductionRun-Start.bru", "startProductionRun", "POST", "$WORK_ORDER/runs".replace("{workOrderId}", "{{workOrderId}}"), "$WORK_ORDER/runs", Availability.COMMAND),
-            BrunoRequest("ProductionRun-Complete.bru", "completeProductionRun", "POST", "$RUN/complete".replace("{workOrderId}", "{{workOrderId}}").replace("{runId}", "{{runId}}"), "$RUN/complete", Availability.PLACEHOLDER)
+            BrunoRequest("ProductionRun-Complete.bru", "completeProductionRun", "POST", "$RUN/complete".replace("{workOrderId}", "{{workOrderId}}").replace("{runId}", "{{runId}}"), "$RUN/complete", Availability.COMMAND, "200")
         )
     }
 }

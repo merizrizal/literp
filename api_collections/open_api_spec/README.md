@@ -262,7 +262,7 @@ The following APIs are planned for future implementation:
 
 ## Security
 
-All 62 business operations (60 implemented, including four Task 05.5 work-order and production-run reads, the Task 05.5 Chunk 4 `planWorkOrder` command, the Task 05.5 Chunk 5 `startWorkOrder` and `cancelWorkOrder` commands, and the Task 05.5 Chunk 6 `startProductionRun` command; 2 Task 05.5 work-order and production-run write placeholders return 501 NOT_IMPLEMENTED) require an OAuth 2.0 bearer access token. The
+All 62 business operations (62 implemented, including four Task 05.5 work-order and production-run reads, the Task 05.5 Chunk 4 `planWorkOrder` command, the Task 05.5 Chunk 5 `startWorkOrder` and `cancelWorkOrder` commands, the Task 05.5 Chunk 6 `startProductionRun` command, and the Task 05.5 Chunk 7 `completeProductionRun` and `completeWorkOrder` commands; no Task 05.5 write returns 501 NOT_IMPLEMENTED) require an OAuth 2.0 bearer access token. The
 runtime verifies RS256 signatures against a locally provisioned public JWKS and
 checks the exact issuer, audience, token lifetime, organization, capability,
 and applicable location/resource scope. The OpenAPI bundles declare this with

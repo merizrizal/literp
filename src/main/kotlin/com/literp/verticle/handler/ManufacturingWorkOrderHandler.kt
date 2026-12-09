@@ -10,12 +10,9 @@ import io.vertx.rxjava3.ext.web.openapi.router.RouterBuilder
 import io.vertx.serviceproxy.ServiceException
 
 /**
- * Task 05.5 Chunk 6 work-order handler. The four reads call the service proxy with the trusted
- * location grant set stored by [ManufacturingScopeHandler]. planWorkOrder, startWorkOrder, cancelWorkOrder and
- * startProductionRun call the proxy with the trusted principal subject, issuer, organization, and grant set.
- * The other two writes (completeWorkOrder and completeProductionRun) remain placeholders: they return 501
- * NOT_IMPLEMENTED only after the checks that run before this handler, and make no service call. No success-shaped
- * response is returned for them, and no path, body, or principal value is echoed.
+ * Task 05.5 Chunk 7 work-order handler. The four reads call the service proxy with the trusted location grant set
+ * stored by [ManufacturingScopeHandler]. All six writes call the proxy with the trusted principal subject, issuer,
+ * organization and grant set. No write returns 501. No path, body, or principal value is echoed in a message.
  */
 class ManufacturingWorkOrderHandler(
     private val manufacturingWorkOrderService: ManufacturingWorkOrderService
@@ -115,7 +112,28 @@ class ManufacturingWorkOrderHandler(
             .onFailure { error -> putWorkOrderWriteFailure(context, error, "Failed to start work order") }
     }
 
-    fun completeWorkOrder(context: RoutingContext) = respondNotImplemented(context)
+    fun completeWorkOrder(context: RoutingContext) {
+        val principal = authenticatedPrincipal(context) ?: return
+        val idempotencyKey = idempotencyKeyHeader(context) ?: return
+        val workOrderId = workOrderIdPath(context) ?: return
+        // The complete command accepts only an absent body or an empty object (EmptyCommandRequest), as start does.
+        if ((requestBody(context)?.size() ?: 0) > 0) {
+            putErrorResponse(context, 400, "Complete accepts no body fields")
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
+
+        manufacturingWorkOrderService.completeWorkOrder(
+            workOrderId,
+            idempotencyKey,
+            principal.subject,
+            principal.issuer,
+            principal.organizationId,
+            JsonArray(authorizedLocationIds.toList())
+        )
+            .onSuccess { result -> putSuccessResponse(context, 200, result) }
+            .onFailure { error -> putWorkOrderWriteFailure(context, error, "Failed to complete work order") }
+    }
 
     fun cancelWorkOrder(context: RoutingContext) {
         val principal = authenticatedPrincipal(context) ?: return
@@ -231,7 +249,36 @@ class ManufacturingWorkOrderHandler(
             .onFailure { error -> putWorkOrderWriteFailure(context, error, "Failed to start production run") }
     }
 
-    fun completeProductionRun(context: RoutingContext) = respondNotImplemented(context)
+    fun completeProductionRun(context: RoutingContext) {
+        val principal = authenticatedPrincipal(context) ?: return
+        val idempotencyKey = idempotencyKeyHeader(context) ?: return
+        val workOrderId = workOrderIdPath(context) ?: return
+        val runId = context.pathParam("runId")?.trim()
+        if (runId.isNullOrEmpty()) {
+            putErrorResponse(context, 400, "runId is required")
+            return
+        }
+        // The body (outputQuantity and scrapQuantity) is validated by the repository, before any write.
+        val payload = requestBody(context)
+        if (payload == null) {
+            putErrorResponse(context, 400, "Request body must be a JSON object")
+            return
+        }
+        val authorizedLocationIds = authorizedLocationIds(context) ?: return
+
+        manufacturingWorkOrderService.completeProductionRun(
+            workOrderId,
+            runId,
+            payload,
+            idempotencyKey,
+            principal.subject,
+            principal.issuer,
+            principal.organizationId,
+            JsonArray(authorizedLocationIds.toList())
+        )
+            .onSuccess { result -> putSuccessResponse(context, 200, result) }
+            .onFailure { error -> putWorkOrderWriteFailure(context, error, "Failed to complete production run") }
+    }
 
     private fun authorizedLocationIds(context: RoutingContext): Set<String>? {
         val locationIds = context.get<Set<String>>(MANUFACTURING_AUTHORIZED_LOCATION_IDS_CONTEXT_KEY)
@@ -283,16 +330,6 @@ class ManufacturingWorkOrderHandler(
         }
     }
 
-    private fun respondNotImplemented(context: RoutingContext) {
-        authenticatedPrincipal(context) ?: return
-        putErrorResponse(
-            context = context,
-            statusCode = 501,
-            message = "Manufacturing work-order operation is not implemented",
-            errorCode = NOT_IMPLEMENTED_ERROR_CODE
-        )
-    }
-
     private fun authenticatedPrincipal(context: RoutingContext): AuthenticatedPrincipal? {
         val principal = context.authenticatedPrincipal()
         if (principal == null) {
@@ -304,7 +341,6 @@ class ManufacturingWorkOrderHandler(
     }
 
     private companion object {
-        const val NOT_IMPLEMENTED_ERROR_CODE = "NOT_IMPLEMENTED"
         const val MAX_IDEMPOTENCY_KEY_LENGTH = 128
         val WORK_ORDER_WRITE_FAILURE_CODES = setOf(400, 404, 409)
         const val DEFAULT_WORK_ORDER_SORT = "workOrderNumber,asc"

@@ -54,6 +54,13 @@ class ManufacturingWorkOrderRepositoryTest {
         const val CANCELLED_EVENT = "CANCELLED"
         const val START_RUN_OP = "startProductionRun"
         const val RUN_START_SUBJECT_INJECTED = "task055-inject-run"
+        const val COMPLETE_RUN_OP = "completeProductionRun"
+        const val COMPLETE_ORDER_OP = "completeWorkOrder"
+        const val RUN_COMPLETE_SUBJECT_INJECTED = "task055-inject-complete-run"
+        const val ORDER_COMPLETE_SUBJECT_INJECTED = "task055-inject-complete-order"
+        const val RUN_COMPLETE_INJECT_FUNCTION = "task055_run_complete_inject_failure"
+        const val ORDER_COMPLETE_INJECT_FUNCTION = "task055_order_complete_inject_failure"
+        const val INJECTED_FAILURE_TEXT = "task055 injected failure"
     }
 
     @BeforeAll
@@ -88,7 +95,9 @@ class ManufacturingWorkOrderRepositoryTest {
 
         assertEquals(expected, result.getJsonObject("pagination").getLong("totalElements"))
         val data = result.getJsonArray("data")
-        assertEquals(expected.toInt(), data.size())
+        // One page holds at most 100 rows. The chunk's disposable database accumulates orders across tests, so the
+        // page is bounded by 100 while totalElements still equals the SQL oracle above.
+        assertEquals(minOf(expected, 100L).toInt(), data.size())
         data.forEach { item ->
             assertEquals(seed.locationId, (item as JsonObject).getString("locationId"))
         }
@@ -235,14 +244,715 @@ class ManufacturingWorkOrderRepositoryTest {
         assertFailsWith<ManufacturingWorkOrderValidation> { repository.listProductionRuns(fixtureSet.inProgressWorkOrderId, 0, 20, "runDate,asc", "DONE", grant).blockingGet() }
     }
 
+    // Task 05.5 Chunk 7: run completion and work-order closure. Every test creates its own orders and runs through the
+    // start commands. No fixture order or run is mutated, because deleteApiFixtures cannot remove event-bearing rows.
+
     @Test
-    fun commandStubsFailExplicitlyAndNeverReturnSuccess() {
-        val grant = setOf(seed.locationId)
-        val payload = JsonObject()
-        assertFailsWith<ManufacturingWorkOrderNotImplemented> { repository.completeWorkOrder(fixtureSet.inProgressWorkOrderId, "key", "subject", "org", grant).blockingGet() }
-        assertFailsWith<ManufacturingWorkOrderNotImplemented> {
-            repository.completeProductionRun(fixtureSet.inProgressWorkOrderId, fixtureSet.firstRunId, payload, "key", "subject", "org", grant).blockingGet()
+    fun completingARunClosesItWithImmutableQuantitiesOneCompletedEventAndOneLedgerRow() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val starter = "cmp-starter-$suffix"
+        val starterIssuer = "cmp-starter-issuer-$suffix"
+        val completer = "cmp-completer-$suffix"
+        val completerIssuer = "cmp-completer-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, starter, starterIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-run-start-$suffix", starter, starterIssuer).getString("runId")
+        val parentBefore = workOrderState(workOrderId)
+        val parentUpdatedBefore = workOrderUpdatedAt(workOrderId)
+        val key = "cmp-run-$suffix"
+
+        val response = completeRunResponse(workOrderId, runId, "8", "2", key, completer, completerIssuer)
+
+        assertEquals("COMPLETED", response.getString("status"))
+        assertEquals("API", response.getString("recordOrigin"))
+        assertDecimal(BigDecimal("8.000"), response.getBigDecimal("outputQuantity"))
+        assertDecimal(BigDecimal("2.000"), response.getBigDecimal("scrapQuantity"))
+        assertDecimal(BigDecimal("80.00"), response.getBigDecimal("yieldPercentage"))
+        assertEquals(completer, response.getString("completedBySubject"))
+        assertEquals(completerIssuer, response.getString("completedByIssuer"))
+        assertEquals(starter, response.getString("startedBySubject"), "The starter is retained separately from the completer")
+        assertEquals(starterIssuer, response.getString("startedByIssuer"))
+        assertTrue(response.getString("completedAt") != null, "completedAt must be set by the completion")
+        val row = runRow(runId)
+        assertEquals("COMPLETED", row["status"])
+        assertEquals("8.000", row["output_quantity"])
+        assertEquals("2.000", row["scrap_quantity"])
+        assertEquals(1L, runCompletedEventsFor(runId))
+        assertEquals(1L, commandRowsForKey(key))
+        assertEquals(200, ledgerResponseStatus(COMPLETE_RUN_OP, key))
+        assertEquals(parentBefore, workOrderState(workOrderId), "A run completion must not change the work order")
+        assertEquals(parentUpdatedBefore, workOrderUpdatedAt(workOrderId), "A run completion must not touch the work-order row")
+    }
+
+    @Test
+    fun completionReplayWithTheSameKeyReturnsTheSavedRunAndWritesNothingNew() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val completer = "cmp-replay-$suffix"
+        val completerIssuer = "cmp-replay-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, "cmp-replay-starter-$suffix", "cmp-replay-starter-issuer-$suffix")
+        val runId = runStartResponse(workOrderId, "cmp-replay-run-$suffix", "cmp-replay-starter-$suffix", "cmp-replay-starter-issuer-$suffix").getString("runId")
+        val key = "cmp-replay-key-$suffix"
+
+        val first = completeRunResponse(workOrderId, runId, "8", "2", key, completer, completerIssuer)
+        val second = completeRunResponse(workOrderId, runId, "8", "2", key, completer, completerIssuer)
+
+        assertEquals(first, second, "A replay returns the saved response unchanged")
+        assertEquals(1L, runCompletedEventsFor(runId))
+        assertEquals(1L, commandRowsForKey(key))
+    }
+
+    @Test
+    fun identicalNewKeyCompletionIsANoOpWithTheSameResultAndNoEvent() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val completer = "cmp-noop-$suffix"
+        val completerIssuer = "cmp-noop-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, "cmp-noop-starter-$suffix", "cmp-noop-starter-issuer-$suffix")
+        val runId = runStartResponse(workOrderId, "cmp-noop-run-$suffix", "cmp-noop-starter-$suffix", "cmp-noop-starter-issuer-$suffix").getString("runId")
+        val firstKey = "cmp-noop-a-$suffix"
+        val secondKey = "cmp-noop-b-$suffix"
+        val first = completeRunResponse(workOrderId, runId, "8", "2", firstKey, completer, completerIssuer)
+
+        // "8.000" and "8" normalise to the same canonical quantities, so the fingerprints and results match.
+        val noop = completeRunResponse(workOrderId, runId, "8.000", "2.000", secondKey, completer, completerIssuer)
+
+        assertEquals(first, noop, "An identical completed result returns the immutable run")
+        assertEquals(1L, runCompletedEventsFor(runId), "An identical no-op writes no event")
+        assertEquals(1L, commandRowsForKey(secondKey))
+        assertEquals(200, ledgerResponseStatus(COMPLETE_RUN_OP, secondKey))
+    }
+
+    @Test
+    fun differentQuantitiesOnACompletedRunConflictAndChangeNothing() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val completer = "cmp-conflict-$suffix"
+        val completerIssuer = "cmp-conflict-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, "cmp-conflict-starter-$suffix", "cmp-conflict-starter-issuer-$suffix")
+        val runId = runStartResponse(workOrderId, "cmp-conflict-run-$suffix", "cmp-conflict-starter-$suffix", "cmp-conflict-starter-issuer-$suffix").getString("runId")
+        completeRunResponse(workOrderId, runId, "8", "2", "cmp-conflict-a-$suffix", completer, completerIssuer)
+        val before = runRow(runId)
+        val changedKey = "cmp-conflict-b-$suffix"
+
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            completeRunResponse(workOrderId, runId, "9", "2", changedKey, completer, completerIssuer)
         }
+
+        assertEquals(before, runRow(runId), "Changed quantities must not change the stored result")
+        assertEquals(1L, runCompletedEventsFor(runId))
+        assertEquals(0L, commandRowsForKey(changedKey))
+    }
+
+    @Test
+    fun sameKeyWithADifferentRunPayloadConflictsAndChangesNothing() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val completer = "cmp-keyconf-$suffix"
+        val completerIssuer = "cmp-keyconf-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, "cmp-keyconf-starter-$suffix", "cmp-keyconf-starter-issuer-$suffix")
+        val runId = runStartResponse(workOrderId, "cmp-keyconf-run-$suffix", "cmp-keyconf-starter-$suffix", "cmp-keyconf-starter-issuer-$suffix").getString("runId")
+        val key = "cmp-keyconf-key-$suffix"
+        completeRunResponse(workOrderId, runId, "8", "2", key, completer, completerIssuer)
+        val before = runRow(runId)
+
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            completeRunResponse(workOrderId, runId, "9", "2", key, completer, completerIssuer)
+        }
+
+        assertEquals(before, runRow(runId))
+        assertEquals(1L, commandRowsForKey(key))
+    }
+
+    @Test
+    fun rejectedRunInputIsRefusedBeforeAnyWriteAndTheRunStaysOpen() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val completer = "cmp-reject-$suffix"
+        val completerIssuer = "cmp-reject-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, "cmp-reject-starter-$suffix", "cmp-reject-starter-issuer-$suffix")
+        val runId = runStartResponse(workOrderId, "cmp-reject-run-$suffix", "cmp-reject-starter-$suffix", "cmp-reject-starter-issuer-$suffix").getString("runId")
+        val cases = listOf(
+            "leading zero" to JsonObject().put("outputQuantity", "01").put("scrapQuantity", "0"),
+            "four fractional digits" to JsonObject().put("outputQuantity", "1.2345").put("scrapQuantity", "0"),
+            "ten whole digits" to JsonObject().put("outputQuantity", "1234567890").put("scrapQuantity", "0"),
+            "JSON number" to JsonObject().put("outputQuantity", 8).put("scrapQuantity", "2"),
+            "negative" to JsonObject().put("outputQuantity", "-1").put("scrapQuantity", "2"),
+            "non-numeric" to JsonObject().put("outputQuantity", "abc").put("scrapQuantity", "0"),
+            "extra field" to JsonObject().put("outputQuantity", "8").put("scrapQuantity", "2").put("operatorId", "other"),
+            "missing scrap" to JsonObject().put("outputQuantity", "8"),
+            "zero attempted total" to JsonObject().put("outputQuantity", "0").put("scrapQuantity", "0.000"),
+            "empty body" to JsonObject()
+        )
+
+        cases.forEachIndexed { index, (label, payload) ->
+            val key = "cmp-reject-$index-$suffix"
+            assertFailsWith<ManufacturingWorkOrderValidation>("$label must be refused") {
+                repository.completeProductionRun(
+                    workOrderId, runId, payload, key, completer, completerIssuer, PLAN_ORG, setOf(seed.locationId)
+                ).blockingGet()
+            }
+            assertEquals(0L, commandRowsForKey(key), "$label must write no ledger row")
+        }
+        assertEquals("IN_PROGRESS", runRow(runId)["status"])
+        assertEquals(0L, runCompletedEventsFor(runId))
+    }
+
+    @Test
+    fun allScrapPartialAndOverPlanOutputAreAllowedAndVarianceIsReported() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-shapes-$suffix"
+        val actorIssuer = "cmp-shapes-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+
+        val allScrap = startAndCompleteRun(workOrderId, "cmp-shapes-scrap-$suffix", "0", "3", actor, actorIssuer)
+        val partial = startAndCompleteRun(workOrderId, "cmp-shapes-partial-$suffix", "4", "1", actor, actorIssuer)
+        val overPlan = startAndCompleteRun(workOrderId, "cmp-shapes-over-$suffix", "12", "0", actor, actorIssuer)
+
+        assertDecimal(BigDecimal("0.00"), allScrap.getBigDecimal("yieldPercentage"))
+        assertDecimal(BigDecimal("80.00"), partial.getBigDecimal("yieldPercentage"))
+        assertDecimal(BigDecimal("100.00"), overPlan.getBigDecimal("yieldPercentage"))
+        val summary = repository.getWorkOrder(workOrderId, setOf(seed.locationId)).blockingGet().getJsonObject("summary")
+        assertDecimal(BigDecimal("16.000"), summary.getBigDecimal("goodOutput"))
+        assertDecimal(BigDecimal("4.000"), summary.getBigDecimal("scrapOutput"))
+        assertDecimal(BigDecimal("6.000"), summary.getBigDecimal("planVariance"))
+
+        val closed = completeOrderResponse(workOrderId, "cmp-shapes-close-$suffix", actor, actorIssuer)
+        assertEquals("COMPLETED", closed.getString("status"))
+        assertDecimal(BigDecimal("16.000"), closed.getBigDecimal("actualQuantity"))
+    }
+
+    @Test
+    fun weightedMultiRunYieldUsesTotalsAndANoAttemptedOrderHasNullYield() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-weighted-$suffix"
+        val actorIssuer = "cmp-weighted-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-weighted-a-$suffix", "8", "2", actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-weighted-b-$suffix", "1", "4", actor, actorIssuer)
+
+        val summary = repository.getWorkOrder(workOrderId, setOf(seed.locationId)).blockingGet().getJsonObject("summary")
+        // Weighted from totals: 9 / 15 = 60.00. An average of the run yields would be (80 + 20) / 2 = 50.00.
+        assertDecimal(BigDecimal("60.00"), summary.getBigDecimal("yieldPercentage"))
+
+        val emptyOrder = startedOrder(planSuffix(), actor, actorIssuer)
+        val emptySummary = repository.getWorkOrder(emptyOrder, setOf(seed.locationId)).blockingGet().getJsonObject("summary")
+        assertNull(emptySummary.getValue("yieldPercentage"), "Nothing attempted gives a null yield, not zero")
+    }
+
+    @Test
+    fun workOrderClosureUsesTheCompletedTotalAndWritesOneEventAndOneLedgerRow() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val starter = "cmp-close-starter-$suffix"
+        val starterIssuer = "cmp-close-starter-issuer-$suffix"
+        val completer = "cmp-close-completer-$suffix"
+        val completerIssuer = "cmp-close-completer-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, starter, starterIssuer)
+        startAndCompleteRun(workOrderId, "cmp-close-a-$suffix", "8", "2", starter, starterIssuer)
+        startAndCompleteRun(workOrderId, "cmp-close-b-$suffix", "1", "0", starter, starterIssuer)
+        val key = "cmp-close-key-$suffix"
+
+        val closed = completeOrderResponse(workOrderId, key, completer, completerIssuer)
+
+        assertEquals("COMPLETED", closed.getString("status"))
+        assertDecimal(BigDecimal("9.000"), closed.getBigDecimal("actualQuantity"))
+        assertEquals(completer, closed.getString("completedBySubject"))
+        assertEquals(completerIssuer, closed.getString("completedByIssuer"))
+        assertEquals(starter, closed.getString("startedBySubject"), "The starter is retained separately")
+        assertTrue(closed.getString("actualEnd") != null, "actualEnd is the completion time")
+        assertDecimal(BigDecimal("-1.000"), closed.getJsonObject("summary").getBigDecimal("planVariance"))
+        assertEquals(1L, eventCount(workOrderId, "COMPLETED"))
+        assertEquals(1L, commandRowsForKey(key))
+        assertEquals(200, ledgerResponseStatus(COMPLETE_ORDER_OP, key))
+        assertEquals("COMPLETED", workOrderRow(workOrderId)["status"])
+    }
+
+    @Test
+    fun closedOrderReplayAndNewKeyRepeatReturnTheCurrentStateWithoutAnEvent() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-repeat-$suffix"
+        val actorIssuer = "cmp-repeat-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-repeat-run-$suffix", "5", "0", actor, actorIssuer)
+        val key = "cmp-repeat-key-$suffix"
+        val first = completeOrderResponse(workOrderId, key, actor, actorIssuer)
+
+        val replay = completeOrderResponse(workOrderId, key, actor, actorIssuer)
+        val repeat = completeOrderResponse(workOrderId, "cmp-repeat-new-$suffix", actor, actorIssuer)
+
+        assertEquals(first, replay)
+        assertEquals(first, repeat, "A new key on a COMPLETED order returns the current state")
+        assertEquals(1L, eventCount(workOrderId, "COMPLETED"), "No event for a replay or a repeat")
+        assertEquals(200, ledgerResponseStatus(COMPLETE_ORDER_OP, "cmp-repeat-new-$suffix"))
+    }
+
+    @Test
+    fun closureNeedsAtLeastOneCompletedRunAndNoOpenRunAndWritesNothingOtherwise() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-need-$suffix"
+        val actorIssuer = "cmp-need-issuer-$suffix"
+        val noRuns = startedOrder(suffix, actor, actorIssuer)
+        val noRunsKey = "cmp-need-none-$suffix"
+        assertFailsWith<ManufacturingWorkOrderConflict> { completeOrderResponse(noRuns, noRunsKey, actor, actorIssuer) }
+        assertEquals(0L, commandRowsForKey(noRunsKey))
+        assertEquals("IN_PROGRESS", workOrderRow(noRuns)["status"])
+
+        val withOpenRun = startedOrder(planSuffix(), actor, actorIssuer)
+        val closedRunId = runStartResponse(withOpenRun, "cmp-need-closed-$suffix", actor, actorIssuer).getString("runId")
+        completeRunResponse(withOpenRun, closedRunId, "3", "0", "cmp-need-closed-c-$suffix", actor, actorIssuer)
+        runStartResponse(withOpenRun, "cmp-need-open-$suffix", actor, actorIssuer)
+        val openKey = "cmp-need-open-close-$suffix"
+        val before = workOrderState(withOpenRun)
+        assertFailsWith<ManufacturingWorkOrderConflict> { completeOrderResponse(withOpenRun, openKey, actor, actorIssuer) }
+        assertEquals(before, workOrderState(withOpenRun))
+        assertEquals(0L, commandRowsForKey(openKey))
+    }
+
+    @Test
+    fun plannedAndCancelledOrdersRefuseCompletionWithoutWriting() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-state-$suffix"
+        val actorIssuer = "cmp-state-issuer-$suffix"
+        val planned = plannedOrder(suffix, actor, actorIssuer)
+        val cancelled = plannedOrder(planSuffix(), actor, actorIssuer)
+        cancelResponse(cancelled, "Stop", "cmp-state-cancel-$suffix", actor, actorIssuer)
+        val plannedKey = "cmp-state-planned-$suffix"
+        val cancelledKey = "cmp-state-cancelled-$suffix"
+
+        assertFailsWith<ManufacturingWorkOrderConflict> { completeOrderResponse(planned, plannedKey, actor, actorIssuer) }
+        assertFailsWith<ManufacturingWorkOrderConflict> { completeOrderResponse(cancelled, cancelledKey, actor, actorIssuer) }
+
+        assertEquals("PLANNED", workOrderRow(planned)["status"])
+        assertEquals("CANCELLED", workOrderRow(cancelled)["status"])
+        assertEquals(0L, commandRowsForKey(plannedKey))
+        assertEquals(0L, commandRowsForKey(cancelledKey))
+    }
+
+    @Test
+    fun legacyOrderAndLegacyRunRefuseCompletionWithoutWriting() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-legacy-$suffix"
+        val actorIssuer = "cmp-legacy-issuer-$suffix"
+        val legacyOrderKey = "cmp-legacy-order-$suffix"
+        val legacyRunKey = "cmp-legacy-run-$suffix"
+        val legacyBefore = runRow(seed.legacyRunId)
+
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            completeOrderResponse(seed.legacyWorkOrderId, legacyOrderKey, actor, actorIssuer)
+        }
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            completeRunResponse(seed.legacyWorkOrderId, seed.legacyRunId, "1", "0", legacyRunKey, actor, actorIssuer)
+        }
+        assertEquals(0L, commandRowsForKey(legacyOrderKey))
+        assertEquals(0L, commandRowsForKey(legacyRunKey))
+        assertEquals(legacyBefore, runRow(seed.legacyRunId))
+
+        // A run with the legacy marker under an API order is refused by the run-level check, not by the parent.
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-legacy-api-run-$suffix", actor, actorIssuer).getString("runId")
+        activePool.preparedQuery("UPDATE production_run SET api_contract_version = NULL WHERE run_id = $1")
+            .rxExecute(Tuple.of(runId)).blockingGet()
+        val markedKey = "cmp-legacy-marked-$suffix"
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            completeRunResponse(workOrderId, runId, "1", "0", markedKey, actor, actorIssuer)
+        }
+        assertEquals(0L, commandRowsForKey(markedKey))
+        assertEquals("IN_PROGRESS", runRow(runId)["status"])
+    }
+
+    @Test
+    fun wrongWorkOrderAndRunPairIsNotFoundEvenForAReplayAndWritesNothing() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-pair-$suffix"
+        val actorIssuer = "cmp-pair-issuer-$suffix"
+        val owner = startedOrder(suffix, actor, actorIssuer)
+        val other = startedOrder(planSuffix(), actor, actorIssuer)
+        val runId = runStartResponse(owner, "cmp-pair-run-$suffix", actor, actorIssuer).getString("runId")
+        val key = "cmp-pair-key-$suffix"
+        completeRunResponse(owner, runId, "4", "1", key, actor, actorIssuer)
+        val before = runRow(runId)
+
+        // The same key with a foreign work order must not replay the owner's saved run.
+        assertFailsWith<ManufacturingWorkOrderNotFound> {
+            completeRunResponse(other, runId, "4", "1", key, actor, actorIssuer)
+        }
+        val freshKey = "cmp-pair-fresh-$suffix"
+        assertFailsWith<ManufacturingWorkOrderNotFound> {
+            completeRunResponse(other, runId, "4", "1", freshKey, actor, actorIssuer)
+        }
+        assertEquals(before, runRow(runId))
+        assertEquals(0L, commandRowsForKey(freshKey))
+        assertEquals("IN_PROGRESS", workOrderRow(other)["status"])
+    }
+
+    @Test
+    fun emptyGrantIsForbiddenAndAnOutOfGrantOrderIsNotFoundForBothCompletions() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-grant-$suffix"
+        val actorIssuer = "cmp-grant-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-grant-run-$suffix", actor, actorIssuer).getString("runId")
+        val elsewhere = createLocation("CG-$suffix", "PRODUCTION", true)
+        val outside = setOf(elsewhere)
+
+        assertFailsWith<ManufacturingWorkOrderForbidden> {
+            completeOrderResponse(workOrderId, "cmp-grant-empty-o-$suffix", actor, actorIssuer, emptySet())
+        }
+        assertFailsWith<ManufacturingWorkOrderForbidden> {
+            completeRunResponse(workOrderId, runId, "1", "0", "cmp-grant-empty-r-$suffix", actor, actorIssuer, emptySet())
+        }
+        assertFailsWith<ManufacturingWorkOrderNotFound> {
+            completeOrderResponse(workOrderId, "cmp-grant-out-o-$suffix", actor, actorIssuer, outside)
+        }
+        assertFailsWith<ManufacturingWorkOrderNotFound> {
+            completeRunResponse(workOrderId, runId, "1", "0", "cmp-grant-out-r-$suffix", actor, actorIssuer, outside)
+        }
+        assertEquals(0L, commandRowsForKey("cmp-grant-empty-o-$suffix"))
+        assertEquals(0L, commandRowsForKey("cmp-grant-out-r-$suffix"))
+        assertEquals("IN_PROGRESS", workOrderRow(workOrderId)["status"])
+        assertEquals("IN_PROGRESS", runRow(runId)["status"])
+    }
+
+    @Test
+    fun aCompletedTotalAboveTheQuantityCapacityIsRefusedBeforeAnyWrite() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-cap-$suffix"
+        val actorIssuer = "cmp-cap-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-cap-a-$suffix", "600000000", "0", actor, actorIssuer)
+        val secondRun = runStartResponse(workOrderId, "cmp-cap-b-$suffix", actor, actorIssuer).getString("runId")
+        val overflowKey = "cmp-cap-over-$suffix"
+
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            completeRunResponse(workOrderId, secondRun, "600000000", "0", overflowKey, actor, actorIssuer)
+        }
+
+        assertEquals(0L, commandRowsForKey(overflowKey))
+        assertEquals("IN_PROGRESS", runRow(secondRun)["status"])
+        assertEquals("IN_PROGRESS", workOrderRow(workOrderId)["status"])
+    }
+
+    @Test
+    fun cancelAndStartAreRefusedOnceARunIsCompletedAndAClosedOrderTakesNoNewRun() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-after-$suffix"
+        val actorIssuer = "cmp-after-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-after-run-$suffix", "5", "0", actor, actorIssuer)
+        val before = workOrderState(workOrderId)
+        val cancelKey = "cmp-after-cancel-$suffix"
+
+        assertFailsWith<ManufacturingWorkOrderConflict> { cancelResponse(workOrderId, "After run", cancelKey, actor, actorIssuer) }
+        assertEquals(before, workOrderState(workOrderId), "Cancel after a run must change nothing")
+        assertEquals(0L, commandRowsForKey(cancelKey))
+
+        completeOrderResponse(workOrderId, "cmp-after-close-$suffix", actor, actorIssuer)
+        val startKey = "cmp-after-start-$suffix"
+        assertFailsWith<ManufacturingWorkOrderConflict> { runStartResponse(workOrderId, startKey, actor, actorIssuer) }
+        assertEquals(1L, runCountFor(workOrderId), "A start after closure must not create a run")
+        assertEquals(0L, commandRowsForKey(startKey))
+    }
+
+    @Test
+    fun anAbandonedOpenRunBlocksClosureAndCancelUntilItIsCompletedThroughTheRunCommand() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-w2-$suffix"
+        val actorIssuer = "cmp-w2-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-w2-run-$suffix", actor, actorIssuer).getString("runId")
+
+        assertFailsWith<ManufacturingWorkOrderConflict> { completeOrderResponse(workOrderId, "cmp-w2-close-$suffix", actor, actorIssuer) }
+        assertFailsWith<ManufacturingWorkOrderConflict> { cancelResponse(workOrderId, "Abandoned", "cmp-w2-cancel-$suffix", actor, actorIssuer) }
+        assertEquals(1L, openRunCountFor(workOrderId), "The abandoned run stays IN_PROGRESS; nothing fabricates its output")
+
+        completeRunResponse(workOrderId, runId, "2", "1", "cmp-w2-run-close-$suffix", actor, actorIssuer)
+        val closed = completeOrderResponse(workOrderId, "cmp-w2-order-close-$suffix", actor, actorIssuer)
+
+        assertEquals("COMPLETED", closed.getString("status"))
+        assertDecimal(BigDecimal("2.000"), closed.getBigDecimal("actualQuantity"))
+    }
+
+    @Test
+    fun completedRunsAndClosedOrdersStayUsableAfterTheProductAndLocationAreDeactivated() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-inactive-$suffix"
+        val actorIssuer = "cmp-inactive-issuer-$suffix"
+        val (productId, bomId) = createActiveBom(suffix, "cinact")
+        val location = createLocation("CI-$suffix", "PRODUCTION", true)
+        val grant = setOf(location)
+        val workOrderId = planResponse(bomId, location, "10.000", PLAN_START, PLAN_END, "cmp-inactive-plan-$suffix", actor, actorIssuer)
+            .getString("workOrderId")
+        startResponse(workOrderId, "cmp-inactive-start-$suffix", actor, actorIssuer, grant)
+        val runId = runStartResponse(workOrderId, "cmp-inactive-run-$suffix", actor, actorIssuer, grant).getString("runId")
+        activePool.preparedQuery("UPDATE product SET active = false WHERE product_id = $1").rxExecute(Tuple.of(productId)).blockingGet()
+        activePool.preparedQuery("UPDATE location SET is_active = false WHERE location_id = $1").rxExecute(Tuple.of(location)).blockingGet()
+        try {
+            val run = completeRunResponse(workOrderId, runId, "6", "1", "cmp-inactive-c-$suffix", actor, actorIssuer, grant)
+            assertEquals("COMPLETED", run.getString("status"))
+            val closed = completeOrderResponse(workOrderId, "cmp-inactive-o-$suffix", actor, actorIssuer, grant)
+            assertEquals("COMPLETED", closed.getString("status"))
+            assertDecimal(BigDecimal("6.000"), closed.getBigDecimal("actualQuantity"))
+            assertFailsWith<ManufacturingWorkOrderConflict> {
+                runStartResponse(workOrderId, "cmp-inactive-new-$suffix", actor, actorIssuer, grant)
+            }
+        } finally {
+            activePool.preparedQuery("UPDATE product SET active = true WHERE product_id = $1").rxExecute(Tuple.of(productId)).blockingGet()
+            activePool.preparedQuery("UPDATE location SET is_active = true WHERE location_id = $1").rxExecute(Tuple.of(location)).blockingGet()
+        }
+    }
+
+    @Test
+    fun completionWritesNoStockReservationOrPaymentRows() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-stock-$suffix"
+        val actorIssuer = "cmp-stock-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-stock-run-$suffix", actor, actorIssuer).getString("runId")
+        val tables = listOf(
+            "inventory_movement", "inventory_reservation", "payment", "receipt",
+            "pos_payment_context", "pos_receipt_refund"
+        )
+        val before = tables.associateWith { scalarLong("SELECT COUNT(*) FROM $it") }
+
+        completeRunResponse(workOrderId, runId, "3", "0", "cmp-stock-c-$suffix", actor, actorIssuer)
+        completeOrderResponse(workOrderId, "cmp-stock-o-$suffix", actor, actorIssuer)
+
+        val after = tables.associateWith { scalarLong("SELECT COUNT(*) FROM $it") }
+        assertEquals(before, after, "Completion must not write any stock, reservation, or payment row")
+    }
+
+    @Test
+    fun failureAfterTheRunCompletionEventRollsBackTheRunUpdateEventAndLedger() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val starter = "cmp-inj-run-starter-$suffix"
+        val starterIssuer = "cmp-inj-run-issuer-$suffix"
+        val key = "cmp-inj-run-key-$suffix"
+        val workOrderId = startedOrder(suffix, starter, starterIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-inj-run-start-$suffix", starter, starterIssuer).getString("runId")
+        val parentBefore = workOrderState(workOrderId)
+        val runBefore = runRow(runId)
+
+        installInjectionTrigger(RUN_COMPLETE_INJECT_FUNCTION, "production_run_event", RUN_COMPLETE_SUBJECT_INJECTED)
+        try {
+            val error = assertFailsWith<Throwable> {
+                completeRunResponse(workOrderId, runId, "8", "2", key, RUN_COMPLETE_SUBJECT_INJECTED, starterIssuer)
+            }
+            assertFalse(error is ManufacturingWorkOrderConflict, "An internal failure must not be reported as a conflict")
+            assertTrue(
+                generateSequence(error) { it.cause }.any { it.message?.contains(INJECTED_FAILURE_TEXT) == true },
+                "The injected failure must be the cause: ${error.message}"
+            )
+            assertEquals(runBefore, runRow(runId), "The run UPDATE must roll back with the event failure")
+            assertEquals(0L, runCompletedEventsFor(runId))
+            assertEquals(0L, commandRowsForKey(key))
+            assertEquals(parentBefore, workOrderState(workOrderId))
+        } finally {
+            removeInjectionTrigger(RUN_COMPLETE_INJECT_FUNCTION, "production_run_event")
+        }
+    }
+
+    @Test
+    fun failureAfterTheWorkOrderCompletionEventRollsBackTheOrderUpdateEventAndLedger() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-inj-order-$suffix"
+        val actorIssuer = "cmp-inj-order-issuer-$suffix"
+        val key = "cmp-inj-order-key-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-inj-order-run-$suffix", "4", "0", actor, actorIssuer)
+        val before = workOrderState(workOrderId)
+
+        installInjectionTrigger(ORDER_COMPLETE_INJECT_FUNCTION, "work_order_event", ORDER_COMPLETE_SUBJECT_INJECTED)
+        try {
+            val error = assertFailsWith<Throwable> {
+                completeOrderResponse(workOrderId, key, ORDER_COMPLETE_SUBJECT_INJECTED, actorIssuer)
+            }
+            assertFalse(error is ManufacturingWorkOrderConflict, "An internal failure must not be reported as a conflict")
+            assertTrue(
+                generateSequence(error) { it.cause }.any { it.message?.contains(INJECTED_FAILURE_TEXT) == true },
+                "The injected failure must be the cause: ${error.message}"
+            )
+            assertEquals(before, workOrderState(workOrderId), "The order UPDATE must roll back with the event failure")
+            assertEquals("IN_PROGRESS", workOrderRow(workOrderId)["status"])
+            assertEquals(0L, eventCount(workOrderId, "COMPLETED"))
+            assertEquals(0L, commandRowsForKey(key))
+        } finally {
+            removeInjectionTrigger(ORDER_COMPLETE_INJECT_FUNCTION, "work_order_event")
+        }
+    }
+
+    // Concurrency (G7-E option A). Each race uses two pool connections and a barrier. The barrier releases both calls
+    // together but does not force an interleaving, so each test asserts the invariant that holds for every interleaving.
+
+    @Test
+    fun raceTwoCompletionsOfOneRunWithDifferentKeysAndTheSameQuantitiesBothReturnOneResult() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val starter = "cmp-race-a-starter-$suffix"
+        val starterIssuer = "cmp-race-a-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, starter, starterIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-race-a-run-$suffix", starter, starterIssuer).getString("runId")
+        val keyA = "cmp-race-a-key-a-$suffix"
+        val keyB = "cmp-race-a-key-b-$suffix"
+
+        val (first, second) = raceTwo(
+            { completeRunResponse(workOrderId, runId, "8", "2", keyA, "cmp-race-a-completer-$suffix", starterIssuer) },
+            { completeRunResponse(workOrderId, runId, "8", "2", keyB, "cmp-race-a-completer-$suffix", starterIssuer) }
+        )
+
+        assertTrue(first.isSuccess && second.isSuccess, "Both identical completions must return 200: ${first.exceptionOrNull()} ${second.exceptionOrNull()}")
+        assertEquals(first.getOrThrow(), second.getOrThrow())
+        assertEquals(1L, runCompletedEventsFor(runId), "Exactly one COMPLETED event")
+        assertEquals(200, ledgerResponseStatus(COMPLETE_RUN_OP, keyA))
+        assertEquals(200, ledgerResponseStatus(COMPLETE_RUN_OP, keyB))
+    }
+
+    @Test
+    fun raceTwoCompletionsOfOneRunWithTheSameKeyWriteOneLedgerRowAndOneEvent() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val starter = "cmp-race-b-starter-$suffix"
+        val starterIssuer = "cmp-race-b-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, starter, starterIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-race-b-run-$suffix", starter, starterIssuer).getString("runId")
+        val key = "cmp-race-b-key-$suffix"
+
+        val (first, second) = raceTwo(
+            { completeRunResponse(workOrderId, runId, "8", "2", key, "cmp-race-b-completer-$suffix", starterIssuer) },
+            { completeRunResponse(workOrderId, runId, "8", "2", key, "cmp-race-b-completer-$suffix", starterIssuer) }
+        )
+
+        assertTrue(first.isSuccess && second.isSuccess, "Both same-key calls must return the saved run: ${first.exceptionOrNull()} ${second.exceptionOrNull()}")
+        assertEquals(first.getOrThrow(), second.getOrThrow())
+        assertEquals(1L, commandRowsForKey(key), "One ledger row for the key")
+        assertEquals(1L, runCompletedEventsFor(runId))
+    }
+
+    @Test
+    fun raceTwoCompletionsWithDifferentQuantitiesCommitExactlyOneResult() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val starter = "cmp-race-c-starter-$suffix"
+        val starterIssuer = "cmp-race-c-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, starter, starterIssuer)
+        val runId = runStartResponse(workOrderId, "cmp-race-c-run-$suffix", starter, starterIssuer).getString("runId")
+        val keyA = "cmp-race-c-key-a-$suffix"
+        val keyB = "cmp-race-c-key-b-$suffix"
+
+        val (first, second) = raceTwo(
+            { completeRunResponse(workOrderId, runId, "8", "2", keyA, "cmp-race-c-completer-$suffix", starterIssuer) },
+            { completeRunResponse(workOrderId, runId, "9", "2", keyB, "cmp-race-c-completer-$suffix", starterIssuer) }
+        )
+
+        val outcomes = listOf(first, second)
+        assertEquals(1, outcomes.count { it.isSuccess }, "Exactly one completion may commit: ${outcomes.map { it.exceptionOrNull() }}")
+        assertTrue(outcomes.single { it.isFailure }.exceptionOrNull() is ManufacturingWorkOrderConflict, "The loser must receive the result conflict")
+        val winnerOutput = if (first.isSuccess) "8.000" else "9.000"
+        assertEquals(winnerOutput, runRow(runId)["output_quantity"], "The stored result equals the winner's")
+        assertEquals(1L, runCompletedEventsFor(runId))
+        assertEquals(0L, commandRowsForKey(if (first.isSuccess) keyB else keyA), "The loser's claim must roll back")
+    }
+
+    @Test
+    fun raceCloseOrderAgainstStartOfANewRunNeverLetsBothSucceed() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-race-d-$suffix"
+        val actorIssuer = "cmp-race-d-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-race-d-run-$suffix", "8", "2", actor, actorIssuer)
+        val closeKey = "cmp-race-d-close-$suffix"
+        val startKey = "cmp-race-d-start-$suffix"
+
+        val (closeOutcome, startOutcome) = raceTwo(
+            { completeOrderResponse(workOrderId, closeKey, actor, actorIssuer) },
+            { runStartResponse(workOrderId, startKey, actor, actorIssuer) }
+        )
+
+        assertEquals(1, listOf(closeOutcome, startOutcome).count { it.isSuccess }, "Never both: close=${closeOutcome.exceptionOrNull()} start=${startOutcome.exceptionOrNull()}")
+        if (closeOutcome.isSuccess) {
+            assertEquals("COMPLETED", workOrderRow(workOrderId)["status"])
+            assertEquals(0L, openRunCountFor(workOrderId))
+            assertTrue(startOutcome.exceptionOrNull() is ManufacturingWorkOrderConflict, "A start after closure must conflict")
+            assertEquals(0L, commandRowsForKey(startKey))
+        } else {
+            assertTrue(closeOutcome.exceptionOrNull() is ManufacturingWorkOrderConflict, "Closure must lose to an open run")
+            assertEquals("IN_PROGRESS", workOrderRow(workOrderId)["status"])
+            assertEquals(1L, openRunCountFor(workOrderId))
+            assertEquals(0L, commandRowsForKey(closeKey))
+        }
+    }
+
+    @Test
+    fun raceCompleteOpenRunAgainstCloseOrderNeverLeavesAClosedOrderWithAnOpenRun() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-race-e-$suffix"
+        val actorIssuer = "cmp-race-e-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-race-e-done-$suffix", "8", "2", actor, actorIssuer)
+        val openRunId = runStartResponse(workOrderId, "cmp-race-e-open-$suffix", actor, actorIssuer).getString("runId")
+        val runKey = "cmp-race-e-run-key-$suffix"
+        val closeKey = "cmp-race-e-close-key-$suffix"
+
+        val (runOutcome, closeOutcome) = raceTwo(
+            { completeRunResponse(workOrderId, openRunId, "3", "0", runKey, actor, actorIssuer) },
+            { completeOrderResponse(workOrderId, closeKey, actor, actorIssuer) }
+        )
+
+        assertTrue(runOutcome.isSuccess, "Completing the open run must succeed: ${runOutcome.exceptionOrNull()}")
+        assertEquals(0L, openRunCountFor(workOrderId), "The open run is closed in every interleaving")
+        if (closeOutcome.isSuccess) {
+            assertEquals("COMPLETED", workOrderRow(workOrderId)["status"])
+        } else {
+            // Closure lost to the open run. Once the run is closed, a retry with a new key closes the order.
+            assertTrue(closeOutcome.exceptionOrNull() is ManufacturingWorkOrderConflict, "Closure may only lose to the open run: ${closeOutcome.exceptionOrNull()}")
+            assertEquals("IN_PROGRESS", workOrderRow(workOrderId)["status"])
+            val retried = completeOrderResponse(workOrderId, "cmp-race-e-retry-$suffix", actor, actorIssuer)
+            assertEquals("COMPLETED", retried.getString("status"))
+        }
+        // In every interleaving the closed order holds the sum of its completed output: 8 + 3 = 11.
+        val (good, _) = completedSums(workOrderId)
+        assertDecimal(BigDecimal("11.000"), good)
+        assertDecimal(good, BigDecimal(requireNotNull(workOrderRow(workOrderId)["actual_quantity"])))
+    }
+
+    @Test
+    fun raceTwoClosuresWithDifferentKeysBothReturnOneStateAndWriteOneEvent() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-race-f-$suffix"
+        val actorIssuer = "cmp-race-f-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+        startAndCompleteRun(workOrderId, "cmp-race-f-run-$suffix", "8", "2", actor, actorIssuer)
+        val keyA = "cmp-race-f-key-a-$suffix"
+        val keyB = "cmp-race-f-key-b-$suffix"
+
+        val (first, second) = raceTwo(
+            { completeOrderResponse(workOrderId, keyA, actor, actorIssuer) },
+            { completeOrderResponse(workOrderId, keyB, actor, actorIssuer) }
+        )
+
+        assertTrue(first.isSuccess && second.isSuccess, "Both closures must return 200: ${first.exceptionOrNull()} ${second.exceptionOrNull()}")
+        assertEquals(first.getOrThrow(), second.getOrThrow())
+        assertEquals(1L, eventCount(workOrderId, "COMPLETED"), "Exactly one COMPLETED work-order event")
+        assertEquals(200, ledgerResponseStatus(COMPLETE_ORDER_OP, keyA))
+        assertEquals(200, ledgerResponseStatus(COMPLETE_ORDER_OP, keyB))
     }
 
     // Task 05.5 Chunk 4 planWorkOrder. Every test writes only into the confirmed literp_task055_<UTC14> database.
@@ -1721,6 +2431,106 @@ class ManufacturingWorkOrderRepositoryTest {
                 "FROM production_run WHERE work_order_id = $1 AND status = 'COMPLETED'"
         ).rxExecute(Tuple.of(workOrderId)).blockingGet().first()
         return row.getBigDecimal("good").setScale(3) to row.getBigDecimal("scrap").setScale(3)
+    }
+
+    /** A PLANNED order at the seed location, started by the given subject and issuer. */
+    private fun startedOrder(suffix: String, subject: String, issuer: String): String {
+        val workOrderId = plannedOrder(suffix, subject, issuer)
+        startResponse(workOrderId, "cmp-order-start-${planSuffix()}", subject, issuer)
+        return workOrderId
+    }
+
+    private fun completeRunResponse(
+        workOrderId: String,
+        runId: String,
+        output: String,
+        scrap: String,
+        key: String,
+        subject: String,
+        issuer: String,
+        grant: Set<String> = setOf(seed.locationId)
+    ): JsonObject = repository.completeProductionRun(
+        workOrderId,
+        runId,
+        JsonObject().put("outputQuantity", output).put("scrapQuantity", scrap),
+        key,
+        subject,
+        issuer,
+        PLAN_ORG,
+        grant
+    ).blockingGet()
+
+    private fun completeOrderResponse(
+        workOrderId: String,
+        key: String,
+        subject: String,
+        issuer: String,
+        grant: Set<String> = setOf(seed.locationId)
+    ): JsonObject = repository.completeWorkOrder(workOrderId, key, subject, issuer, PLAN_ORG, grant).blockingGet()
+
+    /** Starts one run on an IN_PROGRESS order and completes it. The keys derive from the label, which must be unique. */
+    private fun startAndCompleteRun(
+        workOrderId: String,
+        label: String,
+        output: String,
+        scrap: String,
+        subject: String,
+        issuer: String
+    ): JsonObject {
+        val runId = runStartResponse(workOrderId, "$label-start", subject, issuer).getString("runId")
+        return completeRunResponse(workOrderId, runId, output, scrap, "$label-complete", subject, issuer)
+    }
+
+    /** The run columns that a completion may change, read as text so that decimals and nulls compare exactly. */
+    private fun runRow(runId: String): Map<String, String?> {
+        val row = activePool.preparedQuery(
+            "SELECT status::text AS status, output_quantity::text AS output_quantity, " +
+                "scrap_quantity::text AS scrap_quantity, completed_at::text AS completed_at, " +
+                "completed_by_subject, completed_by_issuer, started_by_subject, started_by_issuer, " +
+                "api_contract_version::text AS api_contract_version " +
+                "FROM production_run WHERE run_id = $1"
+        ).rxExecute(Tuple.of(runId)).blockingGet().first()
+        return listOf(
+            "status", "output_quantity", "scrap_quantity", "completed_at", "completed_by_subject",
+            "completed_by_issuer", "started_by_subject", "started_by_issuer", "api_contract_version"
+        ).associateWith { row.getString(it) }
+    }
+
+    private fun runCompletedEventsFor(runId: String): Long =
+        scalarLong("SELECT COUNT(*) FROM production_run_event WHERE run_id = $1 AND event_type = 'COMPLETED'", runId)
+
+    /** The work-order columns that a closure may change, read as text. */
+    private fun workOrderRow(workOrderId: String): Map<String, String?> {
+        val row = activePool.preparedQuery(
+            "SELECT status::text AS status, actual_quantity::text AS actual_quantity, " +
+                "actual_end::text AS actual_end, completed_by_subject, completed_by_issuer " +
+                "FROM work_order WHERE work_order_id = $1"
+        ).rxExecute(Tuple.of(workOrderId)).blockingGet().first()
+        return listOf("status", "actual_quantity", "actual_end", "completed_by_subject", "completed_by_issuer")
+            .associateWith { row.getString(it) }
+    }
+
+    /** Test-only BEFORE INSERT trigger that fails one event write, keyed on a unique actor subject. Dropped in finally. */
+    private fun installInjectionTrigger(functionName: String, table: String, subject: String) {
+        activePool.query(
+            """
+            CREATE OR REPLACE FUNCTION $functionName() RETURNS trigger LANGUAGE plpgsql AS ${'$'}${'$'}
+            BEGIN
+                IF NEW.actor_subject = '$subject' THEN
+                    RAISE EXCEPTION '$INJECTED_FAILURE_TEXT';
+                END IF;
+                RETURN NEW;
+            END;
+            ${'$'}${'$'}
+            """.trimIndent()
+        ).rxExecute().blockingGet()
+        activePool.query("CREATE TRIGGER $functionName BEFORE INSERT ON $table FOR EACH ROW EXECUTE FUNCTION $functionName()")
+            .rxExecute().blockingGet()
+    }
+
+    private fun removeInjectionTrigger(functionName: String, table: String) {
+        activePool.query("DROP TRIGGER IF EXISTS $functionName ON $table").rxExecute().blockingGet()
+        activePool.query("DROP FUNCTION IF EXISTS $functionName()").rxExecute().blockingGet()
     }
 
     private fun assertDecimal(expected: BigDecimal, actual: BigDecimal?) {

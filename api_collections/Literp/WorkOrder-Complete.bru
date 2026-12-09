@@ -16,7 +16,7 @@ headers {
 docs {
   operationId: completeWorkOrder
   request: POST /api/v1/manufacturing/work-orders/{workOrderId}/complete
-  status: Placeholder; returns 501 NOT_IMPLEMENTED after authentication, capability, and location-grant checks. Requires Idempotency-Key. No persistence.
+  status: Implemented command (Task 05.5 Chunk 7). Returns 200 with the COMPLETED work order after authentication, capability, location-grant, and Idempotency-Key checks. Requires Idempotency-Key; the same key replays the saved 200 body. An IN_PROGRESS order with at least one COMPLETED run and no open run is closed; its actual quantity is the sum of completed good output. A new key on a COMPLETED order returns the current state without a new event. A PLANNED or CANCELLED order, a legacy order, an order with no completed run, an order with an open run, and a total above the quantity capacity return 409. An order outside the grant returns 404. A body with any field returns 400. Writes one COMPLETED work-order event and one command-ledger row; no stock, reservation, or payment row is written.
 }
 
 settings {

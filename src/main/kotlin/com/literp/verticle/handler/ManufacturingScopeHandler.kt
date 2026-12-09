@@ -21,17 +21,19 @@ private val MANUFACTURING_GRANT_CONTEXT_OPERATION_IDS = setOf(
     PLAN_WORK_ORDER_OPERATION_ID,
     "startWorkOrder",
     "cancelWorkOrder",
-    "startProductionRun"
+    "startProductionRun",
+    "completeWorkOrder",
+    "completeProductionRun"
 )
 
 /**
- * Manufacturing scope gate for Task 05.5 Chunk 6.
+ * Manufacturing scope gate for Task 05.5 Chunk 7.
  *
  * It refuses an empty location grant set and, for the work-order list, a `locationId` filter outside
  * the grant set. For planWorkOrder it reads the body `locationId` and refuses a location outside the
  * grant set (the repository checks it again). For the four reads and the implemented commands it stores the
  * trusted grant set in the routing context for the proxy call. Resource predicates are enforced in repository
- * SQL, not here. The two placeholder writes still pass only grant presence.
+ * SQL, not here. The two completion writes are in the allowlist, so their grant set reaches the repository.
  */
 class ManufacturingScopeHandler : BaseHandler(ManufacturingScopeHandler::class.java) {
 
