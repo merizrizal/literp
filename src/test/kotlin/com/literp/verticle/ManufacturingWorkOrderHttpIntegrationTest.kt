@@ -43,6 +43,14 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     fun setUp() {
         coreVertx = Vertx.vertx()
         rxVertx = RxVertx.newInstance(coreVertx)
+        // HttpServerVerticle reads Config() on start, which fails without LITERP_PG_* or cfg.properties (the CI
+        // Build job has neither and no database). Skip like the sibling HTTP classes when no database is reachable.
+        val availabilityProbe = TestDatabase.createPool(rxVertx)
+        try {
+            TestDatabase.assumeAvailable(availabilityProbe)
+        } finally {
+            availabilityProbe.rxClose().blockingAwait()
+        }
         securityFixture = SecurityTestFixture(coreVertx)
         deploymentId = coreVertx.deployVerticle(HttpServerVerticle(rxVertx, securityFixture.securityHandler))
             .toCompletionStage()
