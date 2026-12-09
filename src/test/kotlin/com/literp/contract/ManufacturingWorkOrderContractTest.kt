@@ -62,10 +62,6 @@ class ManufacturingWorkOrderContractTest {
                     assertTrue(document.contains("Idempotency-Key"), "${request.fileName} must document the Idempotency-Key")
                     assertFalse(document.contains("501 NOT_IMPLEMENTED"), "${request.fileName} must not document a placeholder")
                 }
-                Availability.PLACEHOLDER -> assertTrue(
-                    document.contains("501 NOT_IMPLEMENTED"),
-                    "${request.fileName} must document placeholder availability"
-                )
             }
             assertFalse(document.contains("Authorization:"), "${request.fileName} must not contain credentials")
             assertFalse(document.contains("accessToken"), "${request.fileName} must not contain token variables")
@@ -125,23 +121,12 @@ class ManufacturingWorkOrderContractTest {
                         assertTrue(responses.containsKey(code), "${request.operationId} must document $code")
                     }
                 }
-                Availability.PLACEHOLDER -> {
-                    assertTrue(responses.containsKey("501"), "${request.operationId} must document 501 NOT_IMPLEMENTED")
-                    assertEquals(
-                        emptyList(),
-                        responses.fieldNames().filter { it.startsWith("2") },
-                        "${request.operationId} must document no 2xx response"
-                    )
-                    WRITE_RESPONSES.forEach { code ->
-                        assertTrue(responses.containsKey(code), "${request.operationId} must document $code")
-                    }
-                }
             }
         }
     }
 
-    /** READ: implemented read. COMMAND: implemented command with its success code. PLACEHOLDER: 501 only. */
-    private enum class Availability { READ, COMMAND, PLACEHOLDER }
+    /** READ: implemented read. COMMAND: implemented command with its success code. */
+    private enum class Availability { READ, COMMAND }
 
     private data class BrunoRequest(
         val fileName: String,
@@ -159,7 +144,6 @@ class ManufacturingWorkOrderContractTest {
         val HTTP_METHODS = setOf("get", "post", "put", "patch", "delete")
         val READ_RESPONSES = listOf("200", "400", "401", "403")
         val COMMAND_RESPONSES = listOf("400", "401", "403", "404", "409")
-        val WRITE_RESPONSES = listOf("400", "401", "403", "501")
         val NOT_FOUND_READS = setOf("getWorkOrder", "listProductionRuns", "getProductionRun")
 
         private const val WORK_ORDERS = "/api/v1/manufacturing/work-orders"

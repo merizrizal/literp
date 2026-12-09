@@ -603,6 +603,123 @@ class ManufacturingWorkOrderHttpIntegrationTest {
     }
 
     @Test
+    fun twoRunsCompleteOverHttpWithOwnResultsWeightedTotalsAndNoMovementEffects() {
+        val fixtures = readFixtures()
+        val location = fixtures.seed.locationId
+        val path = startedOrderPath("two-run", fixtures.seed.bomId, location)
+        val before = movementRowCounts()
+
+        val firstRunId = startedRunId(path, "two-run-first", location)
+        val first = completeRun(
+            path,
+            firstRunId,
+            "two-run-first-result-${UUID.randomUUID()}",
+            JsonObject().put("outputQuantity", "8.000").put("scrapQuantity", "2.000"),
+            location
+        )
+        assertEquals(200, first.status, first.rawBody)
+        assertDecimal("80.00", requireNotNull(first.json).getJsonObject("data").number("yieldPercentage"))
+
+        // A different result on the completed first run conflicts and changes nothing.
+        val changed = completeRun(
+            path,
+            firstRunId,
+            "two-run-first-changed-${UUID.randomUUID()}",
+            JsonObject().put("outputQuantity", "9.000").put("scrapQuantity", "1.000"),
+            location
+        )
+        assertEquals(409, changed.status, changed.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(changed.json), 409, ErrorCodes.CONFLICT)
+
+        val secondRunId = startedRunId(path, "two-run-second", location)
+        val second = completeRun(
+            path,
+            secondRunId,
+            "two-run-second-result-${UUID.randomUUID()}",
+            JsonObject().put("outputQuantity", "3.000").put("scrapQuantity", "3.000"),
+            location
+        )
+        assertEquals(200, second.status, second.rawBody)
+        assertDecimal("50.00", requireNotNull(second.json).getJsonObject("data").number("yieldPercentage"))
+
+        val orderKey = "two-run-order-${UUID.randomUUID()}"
+        val order = completeOrder(path, orderKey, null, location)
+        assertEquals(200, order.status, order.rawBody)
+        val orderData = requireNotNull(order.json).getJsonObject("data")
+        assertEquals("COMPLETED", orderData.getString("status"))
+        assertDecimal("11.000", orderData.number("actualQuantity"))
+        // The summary is weighted from totals (11 of 16), not the mean of the run yields (80 and 50).
+        val summary = orderData.getJsonObject("summary")
+        assertDecimal("11.000", summary.number("goodOutput"))
+        assertDecimal("5.000", summary.number("scrapOutput"))
+        assertDecimal("16.000", summary.number("attemptedOutput"))
+        assertDecimal("68.75", summary.number("yieldPercentage"))
+
+        val orderReplay = completeOrder(path, orderKey, null, location)
+        assertEquals(200, orderReplay.status, orderReplay.rawBody)
+        assertEquals(orderData, requireNotNull(orderReplay.json).getJsonObject("data"), "A replay returns the saved order")
+
+        // Each run keeps its own immutable result after the order closes.
+        val readAuth = readerAuth(setOf(location))
+        val firstRead = http.request("GET", "$path/runs/$firstRunId", null, readAuth)
+        assertEquals(200, firstRead.status, firstRead.rawBody)
+        val firstData = requireNotNull(firstRead.json).getJsonObject("data")
+        assertDecimal("8.000", firstData.number("outputQuantity"))
+        assertDecimal("2.000", firstData.number("scrapQuantity"))
+        assertDecimal("80.00", firstData.number("yieldPercentage"))
+        val secondRead = http.request("GET", "$path/runs/$secondRunId", null, readAuth)
+        assertEquals(200, secondRead.status, secondRead.rawBody)
+        val secondData = requireNotNull(secondRead.json).getJsonObject("data")
+        assertDecimal("3.000", secondData.number("outputQuantity"))
+        assertDecimal("3.000", secondData.number("scrapQuantity"))
+        assertDecimal("50.00", secondData.number("yieldPercentage"))
+
+        assertEquals(
+            before,
+            movementRowCounts(),
+            "Two runs and the closure must not write any stock, reservation, or payment row"
+        )
+    }
+
+    @Test
+    fun cancelBeforeAnyRunRefusesRunStartAndOrderCompletionOverHttp() {
+        val fixtures = readFixtures()
+        val location = fixtures.seed.locationId
+        val planned = http.request(
+            "POST",
+            WORK_ORDERS,
+            planRequestBody(fixtures.seed.bomId, location),
+            planAuth(setOf(location)) + (IDEMPOTENCY_KEY_HEADER to "cancel-first-plan-${UUID.randomUUID()}")
+        )
+        assertEquals(201, planned.status, planned.rawBody)
+        val path = "$WORK_ORDERS/${requireNotNull(planned.json).getJsonObject("data").getString("workOrderId")}"
+
+        val cancelled = http.request(
+            "POST",
+            "$path/cancel",
+            JsonObject().put("reason", "Cancelled before any run"),
+            commandAuth(CANCEL_CAPABILITY, location) + (IDEMPOTENCY_KEY_HEADER to "cancel-first-cancel-${UUID.randomUUID()}")
+        )
+        assertEquals(200, cancelled.status, cancelled.rawBody)
+        val cancelledData = requireNotNull(cancelled.json).getJsonObject("data")
+        assertEquals("CANCELLED", cancelledData.getString("status"))
+        assertNull(cancelledData.getValue("actualStart"), "A cancelled planned order never started")
+
+        val lateRun = http.request(
+            "POST",
+            "$path/runs",
+            null,
+            runAuth(location) + (IDEMPOTENCY_KEY_HEADER to "cancel-first-run-${UUID.randomUUID()}")
+        )
+        assertEquals(409, lateRun.status, lateRun.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(lateRun.json), 409, ErrorCodes.CONFLICT)
+
+        val lateOrder = completeOrder(path, "cancel-first-complete-${UUID.randomUUID()}", null, location)
+        assertEquals(409, lateOrder.status, lateOrder.rawBody)
+        HttpTestSupport.assertErrorEnvelope(requireNotNull(lateOrder.json), 409, ErrorCodes.CONFLICT)
+    }
+
+    @Test
     fun completionRouterRefusesBodyFieldsForeignPairsAndOutOfGrantRequestsAndLeavesTheRunOpen() {
         val fixtures = readFixtures()
         val location = fixtures.seed.locationId
@@ -643,6 +760,14 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         val run = http.request("GET", "$path/runs/$runId", null, readerAuth(setOf(location)))
         assertEquals(200, run.status, run.rawBody)
         assertEquals("IN_PROGRESS", requireNotNull(run.json).getJsonObject("data").getString("status"), "Every refusal leaves the run open")
+    }
+
+    /** Row counts of every table a stock, reservation, or payment write would touch. */
+    private fun movementRowCounts(): Map<String, Long> {
+        val pool = requireNotNull(readPool) { "readFixtures() must open the database pool first" }
+        return MOVEMENT_TABLES.associateWith { table ->
+            pool.preparedQuery("SELECT COUNT(*) FROM $table").rxExecute().blockingGet().first().getLong(0)
+        }
     }
 
     /** Plans one order at the given location and starts it through the router. Returns the order path. */
@@ -858,6 +983,10 @@ class ManufacturingWorkOrderHttpIntegrationTest {
         const val RUN_START_CAPABILITY = "manufacturing.production-run.start"
         const val WORK_ORDER_COMPLETE_CAPABILITY = "manufacturing.work-order.complete"
         const val RUN_COMPLETE_CAPABILITY = "manufacturing.production-run.complete"
+        val MOVEMENT_TABLES = listOf(
+            "inventory_movement", "inventory_reservation", "payment", "receipt",
+            "pos_payment_context", "pos_receipt_refund"
+        )
         val IMPLEMENTED_COMMANDS = setOf(
             "planWorkOrder", "startWorkOrder", "cancelWorkOrder", "startProductionRun",
             "completeWorkOrder", "completeProductionRun"

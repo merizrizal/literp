@@ -3,7 +3,7 @@
 Lightweight ERP core built with Vert.x, Kotlin, and PostgreSQL.
 
 The current branch implements a POS-first sales and inventory backend with:
-- 43 implemented business API operations across 6 domains
+- 62 implemented business API operations across 6 domains
 - movement-based inventory and reservation-backed order fulfillment
 - deterministic Alembic seed data for local testing
 - OpenAPI contracts and a synchronized Bruno collection

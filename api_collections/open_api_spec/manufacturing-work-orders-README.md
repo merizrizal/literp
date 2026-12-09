@@ -12,7 +12,7 @@ operations (Task 05.5).
 The YAML and JSON documents describe the same ten operations. The JSON asset
 is kept synchronized with the YAML source and the application version (`0.0.1`).
 
-## API status: Chunk 7 run completion and work-order closure, Chunk 6 run start, Chunk 5 start and cancel, Chunk 4 plan command, and Chunk 3 reads
+## API status: all ten operations implemented (Task 05.5 Chunks 3 to 7); Chunk 8 acceptance is documented in the plan
 
 Four reads are implemented in Task 05.5 Chunk 3: `listWorkOrders`, `getWorkOrder`,
 `listProductionRuns`, and `getProductionRun`. Each returns `200` with scoped data only
@@ -210,13 +210,19 @@ replay as well. A work order outside the caller's locations also returns `404`.
 Its actual quantity is the sum of the completed good output, and its actual end is the completion time. The
 body must be absent or an empty object. A `COMPLETED` order repeats with its current state and writes no event.
 A `PLANNED` or `CANCELLED` order, a legacy order, an order with no completed run, and an order with an open run
-return `409`. A cancelled order after a run stays `409`. An abandoned open run blocks closure and cancellation
-until `completeProductionRun` closes it.
+return `409`. Cancellation is refused once a run exists (`409`), so a cancelled order never has a run. An
+abandoned open run blocks closure and cancellation until `completeProductionRun` closes it.
 
 Lock order (recorded in the code comments of each function): the scoped work-order row, then the command claim,
 then, for runs, the run row. Neither command takes the graph lock or a BOM, product, or location row, because
 completion reads none of them. An inactive product or location therefore does not block closure. New starts
 stay blocked by inactive references.
+
+Sales-order lock slot (ADS W-10): `planWorkOrder` currently takes the graph lock, the bill-of-material row, the
+command claim, the finished-product row, and the location row, in that order, and then inserts the work order.
+A future Task 05.6 / made-to-order sales-order lock is reserved to go after the graph lock and before the
+work-order insert in `planWorkOrder`. Nothing implements it in Task 05.5: no sales-order row is read or locked,
+and no sales-order link exists.
 
 Each command writes one event (`COMPLETED`) and one command-ledger row in the same transaction. No stock,
 reservation, payment, or material-consumption row is written.
@@ -246,7 +252,7 @@ Four capabilities are introduced: `manufacturing.work-order.read`,
 principal eligibility: `principalKind` must be `HUMAN` and `operator` must be
 `true`. It does not change any existing eligibility.
 
-## Contract rules recorded for the implementing chunks
+## Contract rules
 
 - Every write requires a bounded `Idempotency-Key` (1 to 128 characters). This is
   six writes: `planWorkOrder`, `startWorkOrder`, `completeWorkOrder`,

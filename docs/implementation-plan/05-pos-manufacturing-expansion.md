@@ -181,7 +181,7 @@ Tasks:
 - [x] Add BOM line management endpoints
 - [x] Add Bruno requests for BOM operations (native Bruno smoke pending; `bru` and `LITERP_ACCESS_TOKEN` unavailable locally)
 - [x] Add BOM integration tests
-- [ ] Approve a serializable graph-mutation/lock protocol and stable base-UOM interpretation shared with catalog and execution before relying on immutable recipes (the lock is implemented for the BOM and catalog writers; not yet tested against the Task 05.5 work-order-planning writer)
+- [ ] Approve a serializable graph-mutation/lock protocol and stable base-UOM interpretation shared with catalog and execution before relying on immutable recipes (the lock is implemented for the BOM, catalog and Task 05.5 work-order-planning writers; the planning race with BOM deprecation is covered by `ManufacturingWorkOrderRepositoryTest.planRacingABomDeprecationPinsTheActiveSnapshotOrIsRefusedWithoutWriting`, but the protocol approval remains a human decision)
 
 Done when:
 
@@ -201,8 +201,8 @@ Done when:
 - OpenAPI: 52 `operationId` entries across the five bundles, matching the 52 `businessOperationIds` in `SecurityPolicy.kt`. The pair verifier exits 0. A structural JSON check found 9 BOM operations, none documenting `501`, and activate and deprecate document `200` and `400`.
 - Bruno: nine `Bom-*.bru` requests; the activate and deprecate status lines read "Implemented lifecycle write"; no `501` wording. Native Bruno smoke: PENDING (`bru` not installed; `LITERP_ACCESS_TOKEN` unset).
 - CI gap (C-Q), G7-E `record`: the `Test Baseline` job sets both database variables to `literp_test`, so the DB-backed BOM tests skip in CI. No CI change was made. BOM database evidence is local-only. The `./gradlew build` run without database variables was NOT_RUN locally because its defaults point to `literp_test`, which must not be written.
-- Residual risk, G7-F `accept`: `unit_of_measure.base_unit` is written by `UnitOfMeasureRepository.updateUnitOfMeasure` without a reference guard. No BOM or work-order code reads it at HEAD. The user accepted this risk with: "I accept the unit_of_measure.base_unit risk for Task 05.4 acceptance only." It is a precondition for Task 05.5 and 05.6 acceptance.
-- Protocol gap (line 184, left unchecked): the graph lock is not yet tested against the Task 05.5 work-order-planning writer (ADS line 208).
+- Residual risk, G7-F `accept`: `unit_of_measure.base_unit` is written by `UnitOfMeasureRepository.updateUnitOfMeasure`. A base-unit change is refused with `409` while a BOM or work order references a product whose base UOM is that unit (guard at `UnitOfMeasureRepository.kt` 114-133, committed in `35bf94f`; covered by `MasterDataRepositoryTest` `baseUnitChangeIsRefusedWhileUomIsReferencedByBomOrWorkOrder` and the `PUT /uom/{id}` 409 case in `MasterDataHttpIntegrationTest`; both passed in the Chunk 8 focused run). No BOM or work-order code reads it at HEAD. The user accepted this risk with: "I accept the unit_of_measure.base_unit risk for Task 05.4 acceptance only." It is a precondition for Task 05.5 and 05.6 acceptance.
+- Protocol gap (line 184, left unchecked): the Task 05.5 work-order-planning writer takes the graph lock and its race with BOM deprecation is now covered by `ManufacturingWorkOrderRepositoryTest.planRacingABomDeprecationPinsTheActiveSnapshotOrIsRefusedWithoutWriting` (added in Chunk 8); approval of the graph-mutation/lock protocol (ADS line 208) remains a human decision, so the item stays unchecked.
 - Migration downgrade safety: `scripts/test_migration_downgrade_safety.py` NOT_RUN. It creates its own `literp_downgrade_test_*` databases, which the disposable-database rule for this chunk does not allow. CI runs it (line 166).
 - Formatter: none configured (NOT_RUN).
 - Security review: the new test and documentation lines contain no credential literals or token values. Capability checks use the fixture's exact capabilities.
@@ -215,18 +215,30 @@ Estimate: 5-9 engineer-days
 
 Tasks:
 
-- [ ] Create Work Order OpenAPI spec
-- [ ] Add work order plan/start/complete/cancel endpoints
-- [ ] Add production run start/complete endpoints
-- [ ] Track yield and scrap behavior
-- [ ] Preserve execution-only completion until 05.6 explicitly enables stock policy; distinguish completed results from posted inventory and retain legacy read-only rules
-- [ ] Add Bruno requests for work order and production run operations
+- [x] Create Work Order OpenAPI spec
+- [x] Add work order plan/start/complete/cancel endpoints
+- [x] Add production run start/complete endpoints
+- [x] Track yield and scrap behavior
+- [x] Preserve execution-only completion until 05.6 explicitly enables stock policy; distinguish completed results from posted inventory and retain legacy read-only rules
+- [x] Add Bruno requests for work order and production run operations (native Bruno smoke pending; `bru` and `LITERP_ACCESS_TOKEN` unavailable locally)
 
 Done when:
 
-- [ ] Users can plan, start, complete, and cancel work orders
-- [ ] Production runs capture operator, output, and scrap data
-- [ ] Work order lifecycle behavior is tested and documented
+- [x] Users can plan, start, complete, and cancel work orders
+- [x] Production runs capture operator, output, and scrap data
+- [x] Work order lifecycle behavior is tested and documented
+
+**Local acceptance evidence (Chunk 8; tests and documentation only):**
+
+- Base: branch `phase-05-task-5` at HEAD `2ddd1a0543542bea78c8ee1e9a26de7bbebc92db` (Chunk 7). The Chunk 8 changes are uncommitted.
+- New HTTP tests: `ManufacturingWorkOrderHttpIntegrationTest.twoRunsCompleteOverHttpWithOwnResultsWeightedTotalsAndNoMovementEffects` (two runs, immutable first result, weighted order summary, no stock, reservation, or payment row) and `cancelBeforeAnyRunRefusesRunStartAndOrderCompletionOverHttp`.
+- New concurrency tests (gate G8-D, answered option A; the ADS section VII duplicate-plan-key and plan-versus-BOM-deprecation cases): `ManufacturingWorkOrderRepositoryTest.twoConcurrentPlansWithOneKeyAndOnePayloadCreateExactlyOneOrder`, `twoConcurrentPlansWithOneKeyAndDifferentPayloadsCommitExactlyOneOrder`, and `planRacingABomDeprecationPinsTheActiveSnapshotOrIsRefusedWithoutWriting`. All five new tests pass.
+- Baseline: on a first disposable database (dropped), the ten-class focused set passed 217 of 217 before any Chunk 8 edit.
+- Final round: disposable database `literp_task055_20261209131944` (dropped), migrated to head `b50ae0f83a60` (single head). The work-order repository class passed 89 of 89 in six consecutive runs. The full `cleanTest build` gave 334 tests, 318 passed, 0 failed, 16 skipped. All 16 skips are `ManufacturingBomHttpIntegrationTest` guard skips for the `literp_chunk[3-7]` families, and the chunk7 run below covers them.
+- BOM HTTP on disposable database `literp_chunk7_20261209132051` (the Task 05.4 guard family): `ManufacturingBomHttpIntegrationTest` gave 24 passed, 0 skipped. Both final-round disposable databases were dropped by exact name, and absence was verified.
+- `scripts/verify_migrations.py` against the task055 database: exit 0 (head, seed minimums, BOM and manufacturing execution invariants).
+- Not claimed: native Bruno smoke was not run (gate G8-F, NOT_RUN). Plan line 184 stays unchecked: it is an approval item, and test evidence alone does not close it. Barriers release both calls together but do not force an interleaving, so the race tests assert the invariant for whichever order occurred. An independent read-only review of Chunks 0 to 8 ran on 2026-12-09 with result `NO_BLOCKING_FINDINGS` and six non-blocking findings, which were then repaired in a separate documentation-and-test session. The reviewer did not re-run the DB-backed tests. Native Bruno smoke and the line 184 approval remain open.
+- Residual (Chunk 8 gate G8-E, default option A): `cancelWorkOrder` still takes the graph lock after the command claim. It is unchanged, and the question stays open from Chunk 5.
 
 ### 05.6 Manufacturing Inventory Movements
 

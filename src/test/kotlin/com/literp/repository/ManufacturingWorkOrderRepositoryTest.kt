@@ -643,6 +643,30 @@ class ManufacturingWorkOrderRepositoryTest {
     }
 
     @Test
+    fun aCompletedTotalExactlyAtTheQuantityCapacityIsAcceptedAndOneUnitOfPrecisionAboveItIsRefused() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val actor = "cmp-edge-$suffix"
+        val actorIssuer = "cmp-edge-issuer-$suffix"
+        val workOrderId = startedOrder(suffix, actor, actorIssuer)
+
+        startAndCompleteRun(workOrderId, "cmp-edge-a-$suffix", "999999999.999", "0", actor, actorIssuer)
+
+        val atCap = repository.getWorkOrder(workOrderId, setOf(seed.locationId)).blockingGet().getJsonObject("summary")
+        assertDecimal(BigDecimal("999999999.999"), atCap.getBigDecimal("goodOutput"))
+        val secondRun = runStartResponse(workOrderId, "cmp-edge-b-$suffix", actor, actorIssuer).getString("runId")
+        val overflowKey = "cmp-edge-over-$suffix"
+
+        assertFailsWith<ManufacturingWorkOrderConflict> {
+            completeRunResponse(workOrderId, secondRun, "0.001", "0", overflowKey, actor, actorIssuer)
+        }
+
+        assertEquals(0L, commandRowsForKey(overflowKey))
+        assertEquals("IN_PROGRESS", runRow(secondRun)["status"])
+        assertEquals("IN_PROGRESS", workOrderRow(workOrderId)["status"])
+    }
+
+    @Test
     fun cancelAndStartAreRefusedOnceARunIsCompletedAndAClosedOrderTakesNoNewRun() {
         assertConfirmedDatabase()
         val suffix = planSuffix()
@@ -2188,6 +2212,99 @@ class ManufacturingWorkOrderRepositoryTest {
             assertEquals(0L, runCountFor(workOrderId))
             assertEquals(0L, commandRowsForKey(runKey))
             assertEquals(1L, commandRowsForKey(cancelKey))
+        }
+    }
+
+    @Test
+    fun twoConcurrentPlansWithOneKeyAndOnePayloadCreateExactlyOneOrder() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "plan-race-same-$suffix"
+        val issuer = "plan-race-same-issuer-$suffix"
+        val key = "plan-race-same-key-$suffix"
+        val ordersBefore = scalarLong("SELECT COUNT(*) FROM work_order")
+
+        val (first, second) = raceTwo(
+            { planResponse(seed.bomId, seed.locationId, "10.000", PLAN_START, PLAN_END, key, subject, issuer) },
+            { planResponse(seed.bomId, seed.locationId, "10.000", PLAN_START, PLAN_END, key, subject, issuer) }
+        )
+
+        assertTrue(
+            first.isSuccess && second.isSuccess,
+            "Both same-key plans must return the saved order: ${first.exceptionOrNull()} ${second.exceptionOrNull()}"
+        )
+        val workOrderId = first.getOrThrow().getString("workOrderId")
+        assertEquals(workOrderId, second.getOrThrow().getString("workOrderId"))
+        assertEquals(first.getOrThrow().getString("workOrderNumber"), second.getOrThrow().getString("workOrderNumber"))
+        assertEquals(ordersBefore + 1, scalarLong("SELECT COUNT(*) FROM work_order"))
+        assertEquals(1L, eventCountFor(workOrderId, subject, issuer))
+        assertEquals(1L, ledgerCountFor(key, subject, issuer))
+    }
+
+    @Test
+    fun twoConcurrentPlansWithOneKeyAndDifferentPayloadsCommitExactlyOneOrder() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "plan-race-changed-$suffix"
+        val issuer = "plan-race-changed-issuer-$suffix"
+        val key = "plan-race-changed-key-$suffix"
+        val ordersBefore = scalarLong("SELECT COUNT(*) FROM work_order")
+
+        val (first, second) = raceTwo(
+            { planResponse(seed.bomId, seed.locationId, "10.000", PLAN_START, PLAN_END, key, subject, issuer) },
+            { planResponse(seed.bomId, seed.locationId, "11.000", PLAN_START, PLAN_END, key, subject, issuer) }
+        )
+
+        val outcomes = listOf(first, second)
+        assertEquals(1, outcomes.count { it.isSuccess }, "Exactly one payload may commit under one key")
+        val loser = outcomes.single { it.isFailure }.exceptionOrNull()
+        assertTrue(loser is ManufacturingWorkOrderConflict, "The other payload must conflict: $loser")
+        val winner = outcomes.single { it.isSuccess }.getOrThrow()
+        assertEquals(ordersBefore + 1, scalarLong("SELECT COUNT(*) FROM work_order"))
+        assertEquals(1L, eventCountFor(winner.getString("workOrderId"), subject, issuer))
+        assertEquals(1L, ledgerCountFor(key, subject, issuer))
+    }
+
+    @Test
+    fun planRacingABomDeprecationPinsTheActiveSnapshotOrIsRefusedWithoutWriting() {
+        assertConfirmedDatabase()
+        val suffix = planSuffix()
+        val subject = "plan-bom-race-$suffix"
+        val issuer = "plan-bom-race-issuer-$suffix"
+        val (_, bomId) = createActiveBom(suffix, "race")
+        val planKey = "plan-bom-race-plan-$suffix"
+        val retireKey = "plan-bom-race-retire-$suffix"
+        val ordersBefore = scalarLong("SELECT COUNT(*) FROM work_order")
+        val bomRepository = ManufacturingBomRepository(activePool)
+
+        val (planOutcome, retireOutcome) = raceTwo(
+            { planResponse(bomId, seed.locationId, "3.000", PLAN_START, PLAN_END, planKey, subject, issuer) },
+            { bomRepository.deprecateBillOfMaterial(bomId, retireKey, PLAN_ACTOR, PLAN_ORG).blockingGet() }
+        )
+
+        assertTrue(retireOutcome.isSuccess, "The deprecation must commit: ${retireOutcome.exceptionOrNull()}")
+        assertEquals("DEPRECATED", bomStatus(bomId))
+        if (planOutcome.isSuccess) {
+            // The plan committed before the deprecation. It stays pinned to the ACTIVE snapshot, which must survive it.
+            val plan = planOutcome.getOrThrow()
+            assertEquals(bomId, plan.getString("bomId"))
+            assertEquals(ordersBefore + 1, scalarLong("SELECT COUNT(*) FROM work_order"))
+            assertEquals(1L, eventCountFor(plan.getString("workOrderId"), subject, issuer))
+            assertEquals(1L, ledgerCountFor(planKey, subject, issuer))
+            val later = repository.getWorkOrder(plan.getString("workOrderId"), setOf(seed.locationId)).blockingGet()
+            assertEquals(
+                plan.getJsonObject("executionSnapshot").encode(),
+                later.getJsonObject("executionSnapshot").encode(),
+                "The pinned snapshot must stay valid after its BOM is deprecated"
+            )
+        } else {
+            // The deprecation committed first. The plan must be refused and must not keep its command key.
+            assertTrue(
+                planOutcome.exceptionOrNull() is ManufacturingWorkOrderConflict,
+                "A plan against a deprecated BOM must conflict: ${planOutcome.exceptionOrNull()}"
+            )
+            assertEquals(ordersBefore, scalarLong("SELECT COUNT(*) FROM work_order"))
+            assertEquals(0L, ledgerCountForKey(planKey), "A refused plan must not keep its command key")
         }
     }
 
