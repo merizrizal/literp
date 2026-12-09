@@ -1,0 +1,33 @@
+meta {
+  name: ProductionRun-Complete
+  type: http
+  seq: 67
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/runs/{{runId}}/complete
+  body: json
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: production-run-complete-sample-0001
+}
+
+body:json {
+  {
+    "outputQuantity": "8.000",
+    "scrapQuantity": "2.000"
+  }
+}
+
+docs {
+  operationId: completeProductionRun
+  request: POST /api/v1/manufacturing/work-orders/{workOrderId}/runs/{runId}/complete
+  status: Implemented command (Task 05.5 Chunk 7). Returns 200 with the COMPLETED run after authentication, human-operator eligibility, capability, location-grant, and Idempotency-Key checks. Requires Idempotency-Key and a body of exactly outputQuantity and scrapQuantity as JSON strings; the same key replays the saved 200 body. An identical completed result under a new key returns the run with no event; a different result returns 409. A parent order that is not IN_PROGRESS, a legacy record, and a total above the quantity capacity return 409. A work-order and run pair that do not match, or an order outside the grant, returns 404. A malformed body, a JSON number, an extra field, or a zero total returns 400. Writes one COMPLETED run event and one command-ledger row; no stock, reservation, or payment row is written.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

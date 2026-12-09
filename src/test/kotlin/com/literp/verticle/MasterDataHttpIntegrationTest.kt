@@ -3,6 +3,7 @@ package com.literp.verticle
 import com.literp.common.ErrorCodes
 import com.literp.observability.HttpMetrics
 import com.literp.repository.LocationRepository
+import com.literp.repository.ManufacturingBomRepository
 import com.literp.repository.ProductRepository
 import com.literp.repository.ProductVariantRepository
 import com.literp.repository.UnitOfMeasureRepository
@@ -12,6 +13,7 @@ import com.literp.service.master.impl.ProductVariantServiceImpl
 import com.literp.service.master.impl.UnitOfMeasureServiceImpl
 import com.literp.test.HttpResult
 import com.literp.test.HttpTestSupport
+import com.literp.test.ManufacturingWorkOrderReadFixtures
 import com.literp.test.SecurityTestFixture
 import com.literp.test.TestDatabase
 import com.literp.verticle.handler.LocationHandler
@@ -27,7 +29,9 @@ import io.vertx.rxjava3.ext.web.openapi.router.RouterBuilder
 import io.vertx.rxjava3.openapi.contract.OpenAPIContract
 import io.vertx.rxjava3.sqlclient.Pool
 import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeAll
+import kotlin.test.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import java.util.UUID
@@ -596,6 +600,32 @@ class MasterDataHttpIntegrationTest {
             route("/api/v1/*").subRouter(productRouterBuilder.createRouter())
             route("/api/v1/*").subRouter(locationRouterBuilder.createRouter())
         }
+    }
+
+    @Test
+    fun uomBaseUnitChangeReturns409WhileReferencedByBillOfMaterial() {
+        val databaseName = ManufacturingWorkOrderReadFixtures.disposableDatabaseName()
+        assumeTrue(
+            databaseName != null,
+            "W-9 HTTP fixture writes a bill of material; it runs only against a confirmed disposable database"
+        )
+        ManufacturingWorkOrderReadFixtures.assertCurrentDatabase(pool, requireNotNull(databaseName))
+        val suffix = suffix()
+        val uomId = UnitOfMeasureRepository(pool)
+            .createUnitOfMeasure("R$suffix", "HTTP Referenced $suffix", null)
+            .blockingGet()
+            .getString("uomId")
+        val productId = ProductRepository(pool)
+            .createProduct("HR-$suffix", "HTTP Referenced Product $suffix", "STOCK", uomId, true, JsonObject())
+            .blockingGet()
+            .getString("productId")
+        ManufacturingBomRepository(pool)
+            .createBillOfMaterial(productId, 1, "http-w9-key-$suffix", "http-w9-actor-$suffix", "http-w9-org-$suffix")
+            .blockingGet()
+
+        expect("PUT", "/uom/$uomId", 409, JsonObject().put("name", "HTTP Referenced $suffix").put("baseUnit", "KG"))
+        val current = expect("GET", "/uom/$uomId", 200).json!!.getJsonObject("data")
+        assertEquals(null, current.getString("baseUnit"))
     }
 
     private fun expect(

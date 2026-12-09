@@ -1,0 +1,21 @@
+meta {
+  name: WorkOrder-List
+  type: http
+  seq: 58
+}
+
+get {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders
+  auth: inherit
+}
+
+docs {
+  operationId: listWorkOrders
+  request: GET /api/v1/manufacturing/work-orders
+  status: Implemented read (Task 05.5 Chunk 3). Returns 200 with the scoped page after authentication, capability, and location-grant checks. A locationId outside the grant returns 403. Read only; no persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

@@ -85,12 +85,15 @@ enum class ResourceScopeRequirement {
     POS_AUTHORIZED_LOCATION_SET,
     POS_TERMINAL_LOCATION,
     POS_SHIFT_TERMINAL_LOCATION,
-    POS_RECEIPT_ORDER_LOCATION
+    POS_RECEIPT_ORDER_LOCATION,
+    MANUFACTURING_WORK_ORDER_LOCATION,
+    MANUFACTURING_PRODUCTION_RUN_LOCATION
 }
 
 enum class PrincipalEligibility {
     AUTHENTICATED,
     HUMAN,
+    HUMAN_OPERATOR,
     PUBLIC,
     OPERATOR_OR_SERVICE
 }
@@ -152,6 +155,8 @@ class ExplicitSecurityPolicy(
         PrincipalEligibility.AUTHENTICATED,
         PrincipalEligibility.PUBLIC -> true
         PrincipalEligibility.HUMAN -> principal.principalKind == PrincipalKind.HUMAN
+        PrincipalEligibility.HUMAN_OPERATOR ->
+            principal.principalKind == PrincipalKind.HUMAN && principal.operator
         PrincipalEligibility.OPERATOR_OR_SERVICE ->
             principal.operator || principal.principalKind == PrincipalKind.SERVICE
     }
@@ -322,6 +327,48 @@ private val EXPLICIT_POLICY_RULES: Map<String, PolicyRule> = linkedMapOf(
     "removeBillOfMaterialLine" to PolicyRule(
         capability = "manufacturing.bom.write",
         principalEligibility = PrincipalEligibility.HUMAN
+    ),
+    "listWorkOrders" to PolicyRule(
+        capability = "manufacturing.work-order.read",
+        resourceScope = ResourceScopeRequirement.AUTHORIZED_LOCATION_SET
+    ),
+    "planWorkOrder" to PolicyRule(
+        capability = "manufacturing.work-order.plan",
+        resourceScope = ResourceScopeRequirement.AUTHORIZED_LOCATION
+    ),
+    "getWorkOrder" to PolicyRule(
+        capability = "manufacturing.work-order.read",
+        resourceScope = ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION
+    ),
+    "startWorkOrder" to PolicyRule(
+        capability = "manufacturing.work-order.start",
+        resourceScope = ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION
+    ),
+    "completeWorkOrder" to PolicyRule(
+        capability = "manufacturing.work-order.complete",
+        resourceScope = ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION
+    ),
+    "cancelWorkOrder" to PolicyRule(
+        capability = "manufacturing.work-order.cancel",
+        resourceScope = ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION
+    ),
+    "listProductionRuns" to PolicyRule(
+        capability = "manufacturing.production-run.read",
+        resourceScope = ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION
+    ),
+    "getProductionRun" to PolicyRule(
+        capability = "manufacturing.production-run.read",
+        resourceScope = ResourceScopeRequirement.MANUFACTURING_PRODUCTION_RUN_LOCATION
+    ),
+    "startProductionRun" to PolicyRule(
+        capability = "manufacturing.production-run.start",
+        resourceScope = ResourceScopeRequirement.MANUFACTURING_WORK_ORDER_LOCATION,
+        principalEligibility = PrincipalEligibility.HUMAN_OPERATOR
+    ),
+    "completeProductionRun" to PolicyRule(
+        capability = "manufacturing.production-run.complete",
+        resourceScope = ResourceScopeRequirement.MANUFACTURING_PRODUCTION_RUN_LOCATION,
+        principalEligibility = PrincipalEligibility.HUMAN_OPERATOR
     ),
     UtilityOperationIds.ROOT to PolicyRule(
         capability = null,

@@ -137,7 +137,7 @@ class PosDowngradeSafetyTest(unittest.TestCase):
         # Alembic runs a downgrade request as one transaction, so a refused run
         # rolls back the bill-of-material step too and leaves the head in place.
         self.assert_refused(
-            "d5a1e9c3f7b2", "SELECT * FROM pos_payment_context", "f3a7c9e1d5b2"
+            "b50ae0f83a60", "SELECT * FROM pos_payment_context", "f3a7c9e1d5b2"
         )
         self.assertEqual([(0,)], self.query("SELECT count(*) FROM pos_receipt_refund"))
         self.assertTrue(
@@ -211,7 +211,7 @@ class PosDowngradeSafetyTest(unittest.TestCase):
                 str(downgrade_errors[0]),
             )
             self.assertEqual(
-                [("d5a1e9c3f7b2",)],
+                [("b50ae0f83a60",)],
                 self.query("SELECT version_num FROM alembic_version"),
             )
             self.assertEqual(
@@ -252,7 +252,7 @@ class PosDowngradeSafetyTest(unittest.TestCase):
             )
         """)
         self.assert_refused(
-            "d5a1e9c3f7b2",
+            "b50ae0f83a60",
             "SELECT * FROM manufacturing_command_ledger",
             "c7a8e2f4d6b1",
         )

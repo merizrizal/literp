@@ -1,16 +1,21 @@
 package com.literp.repository
 
 import com.literp.common.ErrorCodes
+import com.literp.test.ManufacturingWorkOrderReadFixtures
 import com.literp.test.TestDatabase
 import io.vertx.core.Vertx
 import io.vertx.core.json.JsonObject
 import io.vertx.rxjava3.sqlclient.Pool
+import io.vertx.rxjava3.sqlclient.Tuple
 import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -217,6 +222,119 @@ class MasterDataRepositoryTest {
             productIds.forEach { productId -> deleteProductIfPresent(productId) }
             locationIds.forEach { locationId -> deleteLocationIfPresent(locationId) }
         }
+    }
+
+    @Test
+    fun baseUnitChangeIsRefusedWhileUomIsReferencedByBomOrWorkOrder() {
+        requireDisposableDatabaseName()
+        val suffix = suffix()
+        val actor = "w9-actor-$suffix"
+        val org = "w9-org-$suffix"
+        val bomRepository = ManufacturingBomRepository(pool)
+
+        // Finished product of a bill of material.
+        val finishedUom = createUom("F", suffix, "W9 Finished")
+        val finishedProduct = createStockProduct("W9F-$suffix", finishedUom, "W9 Finished Product $suffix")
+        bomRepository.createBillOfMaterial(finishedProduct, 1, "w9-finished-$suffix", actor, org).blockingGet()
+        assertBaseUnitRefused(finishedUom, "W9 Finished $suffix", "KG", "W9 Finished $suffix", null)
+        // Name-only changes on the same referenced UOM are not guarded.
+        val renamed = uomRepository.updateUnitOfMeasure(finishedUom, "W9 Finished Renamed $suffix", null).blockingGet()
+        assertEquals("W9 Finished Renamed $suffix", renamed.getString("name"))
+        assertEquals(null, renamed.getString("baseUnit"))
+
+        // Component line of a bill of material.
+        val componentUom = createUom("C", suffix, "W9 Component")
+        val componentProduct = createStockProduct("W9C-$suffix", componentUom, "W9 Component Product $suffix")
+        val parentProduct = createStockProduct("W9P-$suffix", TestDatabase.SEED_UOM_UNIT, "W9 Parent Product $suffix")
+        val parentBomId = bomRepository.createBillOfMaterial(parentProduct, 1, "w9-parent-$suffix", actor, org)
+            .blockingGet()
+            .getString("bomId")
+        bomRepository.addBillOfMaterialLine(parentBomId, componentProduct, "1.000", "0.00", 1, "w9-line-$suffix", actor, org)
+            .blockingGet()
+        assertBaseUnitRefused(componentUom, "W9 Component $suffix", "KG", "W9 Component $suffix", null)
+
+        // Product of a work order.
+        val workOrderUom = createUom("W", suffix, "W9 Work Order")
+        val workOrderProduct = createStockProduct("W9W-$suffix", workOrderUom, "W9 Work Order Product $suffix")
+        val workOrderBomId = bomRepository.createBillOfMaterial(workOrderProduct, 1, "w9-wo-bom-$suffix", actor, org)
+            .blockingGet()
+            .getString("bomId")
+        insertWorkOrder(UUID.randomUUID().toString(), "WO-W9-$suffix", workOrderProduct, workOrderBomId, firstLocationId())
+        assertBaseUnitRefused(workOrderUom, "W9 Work Order $suffix", "KG", "W9 Work Order $suffix", null)
+    }
+
+    @Test
+    fun baseUnitChangeIsAllowedWithoutBomOrWorkOrderReference() {
+        requireDisposableDatabaseName()
+        val suffix = suffix()
+
+        // A UOM with no product is unreferenced.
+        val freeUom = createUom("U", suffix, "W9 Free")
+        val updated = uomRepository.updateUnitOfMeasure(freeUom, "W9 Free Renamed $suffix", "KG").blockingGet()
+        assertEquals("KG", updated.getString("baseUnit"))
+        assertEquals("KG", uomRepository.getUnitOfMeasure(freeUom).blockingGet().getString("baseUnit"))
+
+        // A product that is in no bill of material or work order does not block the change.
+        val productOnlyUom = createUom("P", suffix, "W9 Product Only")
+        createStockProduct("W9PO-$suffix", productOnlyUom, "W9 Product Only Product $suffix")
+        val changed = uomRepository.updateUnitOfMeasure(productOnlyUom, "W9 Product Only $suffix", "L").blockingGet()
+        assertEquals("L", changed.getString("baseUnit"))
+        val sameBaseUnit = uomRepository.updateUnitOfMeasure(productOnlyUom, "W9 Product Only Again $suffix", "L").blockingGet()
+        assertEquals("W9 Product Only Again $suffix", sameBaseUnit.getString("name"))
+
+        // A missing UOM is still reported as not found, not as a guard decision.
+        assertStatusError(404) {
+            uomRepository.updateUnitOfMeasure(UUID.randomUUID().toString(), "Missing $suffix", "KG").blockingGet()
+        }
+    }
+
+    private fun requireDisposableDatabaseName(): String {
+        val name = ManufacturingWorkOrderReadFixtures.disposableDatabaseName()
+        assumeTrue(
+            name != null,
+            "W-9 guard fixtures write bill-of-material and work-order rows; they run only against a confirmed disposable database"
+        )
+        ManufacturingWorkOrderReadFixtures.assertCurrentDatabase(pool, requireNotNull(name))
+        return requireNotNull(name)
+    }
+
+    private fun createUom(kind: String, suffix: String, label: String): String =
+        uomRepository.createUnitOfMeasure("$kind$suffix", "$label $suffix", null).blockingGet().getString("uomId")
+
+    private fun createStockProduct(sku: String, uomId: String, name: String): String =
+        productRepository.createProduct(sku, name, "STOCK", uomId, true, JsonObject()).blockingGet().getString("productId")
+
+    private fun firstLocationId(): String =
+        pool.preparedQuery("SELECT location_id FROM location ORDER BY location_id LIMIT 1")
+            .rxExecute()
+            .blockingGet()
+            .first()
+            .getString("location_id")
+
+    private fun insertWorkOrder(workOrderId: String, workOrderNumber: String, productId: String, bomId: String, locationId: String) {
+        pool.preparedQuery(
+            "INSERT INTO work_order (work_order_id, work_order_number, product_id, bom_id, location_id, planned_quantity, status, " +
+                "planned_start, planned_end) VALUES ($1, $2, $3, $4, $5, $6::numeric, 'PLANNED'::work_order_status, NOW(), NOW() + INTERVAL '1 day')"
+        ).rxExecute(
+            Tuple.from(listOf(workOrderId, workOrderNumber, productId, bomId, locationId, BigDecimal("1.000")))
+        ).blockingGet()
+    }
+
+    // The service wraps the refusal in a RuntimeException from blockingGet, so match the cause chain, then check the
+    // UOM is unchanged.
+    private fun assertBaseUnitRefused(
+        uomId: String,
+        name: String,
+        baseUnit: String?,
+        expectedName: String,
+        expectedBaseUnit: String?
+    ) {
+        val error = assertFailsWith<Throwable> { uomRepository.updateUnitOfMeasure(uomId, name, baseUnit).blockingGet() }
+        val messages = generateSequence(error) { it.cause }.mapNotNull { it.message }.toList()
+        assertTrue(messages.any { it.contains("referenced") }, "Expected a referenced refusal but was: $messages")
+        val after = uomRepository.getUnitOfMeasure(uomId).blockingGet()
+        assertEquals(expectedName, after.getString("name"))
+        assertEquals(expectedBaseUnit, after.getString("baseUnit"))
     }
 
     private fun assertPagination(response: JsonObject, page: Int, size: Int, totalElements: Int, totalPages: Int) {

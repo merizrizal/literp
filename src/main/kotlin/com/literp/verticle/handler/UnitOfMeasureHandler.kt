@@ -82,7 +82,8 @@ class UnitOfMeasureHandler(private val uomService: UnitOfMeasureService) : BaseH
                     context = context,
                     error = error,
                     internalErrorMessage = "Failed to update UOM",
-                    notFoundMessage = "UOM not found"
+                    notFoundMessage = "UOM not found",
+                    conflictMessage = "UOM base unit is referenced and cannot be changed"
                 )
             }
     }

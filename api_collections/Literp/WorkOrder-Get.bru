@@ -1,0 +1,21 @@
+meta {
+  name: WorkOrder-Get
+  type: http
+  seq: 60
+}
+
+get {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}
+  auth: inherit
+}
+
+docs {
+  operationId: getWorkOrder
+  request: GET /api/v1/manufacturing/work-orders/{workOrderId}
+  status: Implemented read (Task 05.5 Chunk 3). Returns 200 with the scoped work order after authentication, capability, and location-grant checks. A missing or out-of-scope work order returns 404. Read only; no persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

@@ -143,7 +143,15 @@ class SecurityTestFixture(
             "pos.shift.close",
             "pos.receipt.read",
             "manufacturing.bom.read",
-            "manufacturing.bom.write"
+            "manufacturing.bom.write",
+            "manufacturing.work-order.read",
+            "manufacturing.work-order.plan",
+            "manufacturing.work-order.start",
+            "manufacturing.work-order.complete",
+            "manufacturing.work-order.cancel",
+            "manufacturing.production-run.read",
+            "manufacturing.production-run.start",
+            "manufacturing.production-run.complete"
         )
     }
 }

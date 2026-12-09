@@ -2091,18 +2091,19 @@ class ManufacturingBomRepositoryTest {
 
         val RFC3339_UTC = Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z""")
         val DISPOSABLE_DATABASE_NAME = Regex("""literp_chunk[3-7]_\d{14}""")
+        val DISPOSABLE_TASK055_DATABASE_NAME = Regex("""literp_task055_\d{14}""")
         const val FIXTURE_SKIP_REASON =
             "Fixture-writing test needs LITERP_TEST_PG_DATABASE=literp_chunk3_<UTC14> (G2=i); skipped so literp_test is not written"
 
         fun disposableFixtureDatabase(): Boolean =
-            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_DATABASE_NAME.matches(it) } ?: false
+            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_DATABASE_NAME.matches(it) || DISPOSABLE_TASK055_DATABASE_NAME.matches(it) } ?: false
 
         val DISPOSABLE_CHUNK4_DATABASE_NAME = Regex("""literp_chunk[3-7]_\d{14}""")
         const val CHUNK4_SKIP_REASON =
             "Chunk 4 write-path test needs LITERP_TEST_PG_DATABASE=literp_chunk4_<UTC14> (G4-B=i); skipped so literp_test is not written"
 
         fun disposableChunk4Database(): Boolean =
-            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_CHUNK4_DATABASE_NAME.matches(it) } ?: false
+            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_CHUNK4_DATABASE_NAME.matches(it) || DISPOSABLE_TASK055_DATABASE_NAME.matches(it) } ?: false
 
         const val ADD_LINE_OPERATION = "addBillOfMaterialLine"
         const val ADD_LINE_TARGET = "bill_of_material_line"
@@ -2118,14 +2119,14 @@ class ManufacturingBomRepositoryTest {
             "Chunk 5 write-path test needs LITERP_TEST_PG_DATABASE=literp_chunk5_<UTC14> (G5-B=i); skipped so literp_test is not written"
 
         fun disposableChunk5Database(): Boolean =
-            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_CHUNK5_DATABASE_NAME.matches(it) } ?: false
+            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_CHUNK5_DATABASE_NAME.matches(it) || DISPOSABLE_TASK055_DATABASE_NAME.matches(it) } ?: false
 
         val DISPOSABLE_CHUNK6_DATABASE_NAME = Regex("""literp_chunk[67]_\d{14}""")
         const val CHUNK6_SKIP_REASON =
             "Chunk 6 lifecycle test needs LITERP_TEST_PG_DATABASE=literp_chunk6_<UTC14> (G6-B=i); skipped so literp_test is not written"
 
         fun disposableChunk6Database(): Boolean =
-            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_CHUNK6_DATABASE_NAME.matches(it) } ?: false
+            System.getenv("LITERP_TEST_PG_DATABASE")?.let { DISPOSABLE_CHUNK6_DATABASE_NAME.matches(it) || DISPOSABLE_TASK055_DATABASE_NAME.matches(it) } ?: false
 
         const val PRODUCT_REFERENCED_MESSAGE = "Product is referenced by a bill of material or work order"
         const val DEPRECATED_ACTIVATION_MESSAGE = "Bill of material is deprecated and cannot be activated"

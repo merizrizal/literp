@@ -1,0 +1,25 @@
+meta {
+  name: WorkOrder-Start
+  type: http
+  seq: 61
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/start
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: work-order-start-sample-0001
+}
+
+docs {
+  operationId: startWorkOrder
+  request: POST /api/v1/manufacturing/work-orders/{workOrderId}/start
+  status: Implemented command (Task 05.5 Chunk 5). Returns 200 with the work order in IN_PROGRESS after authentication, capability, location-grant, and Idempotency-Key checks. Requires Idempotency-Key; the same key replays the saved 200 body. A new key on an IN_PROGRESS order returns the current state without a new event. A CANCELLED or COMPLETED order, a legacy order, or a PLANNED order whose pinned definition no longer matches returns 409. An order outside the grant returns 404. A body with any field returns 400. Writes one STARTED event and one command-ledger row; no stock, reservation, or payment row is written.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

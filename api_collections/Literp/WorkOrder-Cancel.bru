@@ -1,0 +1,32 @@
+meta {
+  name: WorkOrder-Cancel
+  type: http
+  seq: 63
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/cancel
+  body: json
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: work-order-cancel-sample-0001
+}
+
+body:json {
+  {
+    "reason": "Sample cancellation reason"
+  }
+}
+
+docs {
+  operationId: cancelWorkOrder
+  request: POST /api/v1/manufacturing/work-orders/{workOrderId}/cancel
+  status: Implemented command (Task 05.5 Chunk 5). Returns 200 with the CANCELLED work order after authentication, capability, location-grant, and Idempotency-Key checks. Requires Idempotency-Key and a nonblank reason of at most 500 characters; the same key with the same reason replays the saved 200 body, and a changed reason with the same key returns 409. A PLANNED or IN_PROGRESS order with no production run is cancelled with zero actual quantity. An order with a production run, a COMPLETED order, a legacy order, or a CANCELLED order cancelled with a different reason returns 409. An order outside the grant returns 404. Writes one CANCELLED event and one command-ledger row; no stock, reservation, or payment row is written.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

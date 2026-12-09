@@ -206,7 +206,9 @@ Receipt/Invoice records. Denormalized copy of order for offline storage.
 
 ---
 
-### 5. Manufacturing Extension (Future)
+### 5. Manufacturing Extension
+
+BillOfMaterial, BOMLine, WorkOrder and ProductionRun are implemented (BOM API in Task 05.4, work-order and production-run API in Task 05.5). Manufacturing inventory movements and any stock posting for runs belong to Task 05.6 and are not implemented; `material_consumed` below stays a legacy field.
 
 #### BillOfMaterial
 Recipe for assembled or manufactured products.
@@ -223,7 +225,7 @@ Components in a BOM.
 
 **Fields:**
 - `bom_line_id` (UUID, PK)
-- `bom_id` (FK → `bill_of_material.bom_id`, cascade delete)
+- `bom_id` (FK → `bill_of_material.bom_id`, ON DELETE RESTRICT since migration `d5a1e9c3f7b2`)
 - `component_product_id` (FK → `product.product_id`)
 - `component_sku` (string)
 - `quantity_per_unit` (decimal) – how many of this component per finished good
@@ -250,6 +252,18 @@ Production order to manufacture goods.
 - `notes` (text)
 - `created_at`, `updated_at`
 
+Execution columns added by migration `b50ae0f83a60` (all nullable; legacy rows keep NULL in every one of them, and no value is invented for historical rows):
+- `api_contract_version` (int) – marks rows written by the work-order API
+- `planned_by_subject`, `planned_by_issuer` (string)
+- `started_by_subject`, `started_by_issuer` (string)
+- `completed_by_subject`, `completed_by_issuer` (string)
+- `cancelled_by_subject`, `cancelled_by_issuer` (string)
+- `cancellation_reason` (string, max 500)
+- `cancelled_at` (timestamp)
+- `execution_snapshot` (JSON) – pinned execution snapshot
+
+The same migration adds checks (`planned_quantity > 0`, `actual_quantity` null or nonnegative, `planned_start < planned_end`, and `actual_start <= actual_end` when both are set) and the sequence `work_order_number_seq` for `WO-<n>` numbers. Existing numbers are not changed.
+
 #### ProductionRun
 Execution details of a work order (batch/lot tracking).
 
@@ -263,6 +277,30 @@ Execution details of a work order (batch/lot tracking).
 - `scrap_quantity` (decimal)
 - `status` (ENUM: IN_PROGRESS | COMPLETED)
 - `created_at`, `updated_at`
+
+Execution columns added by migration `b50ae0f83a60` (all nullable; legacy rows keep NULL in every one of them):
+- `api_contract_version` (int) – marks rows written by the work-order API
+- `started_at`, `completed_at` (timestamp)
+- `started_by_subject`, `started_by_issuer` (string)
+- `completed_by_subject`, `completed_by_issuer` (string)
+
+The same migration adds checks (`output_quantity >= 0`, `scrap_quantity >= 0`, and a positive output plus scrap total for API-marked `COMPLETED` runs) and a partial unique index that allows at most one `IN_PROGRESS` run per work order.
+
+#### WorkOrderEvent and ProductionRunEvent
+Append-only execution events added by migration `b50ae0f83a60`. Update, delete and truncate are rejected by triggers, following the `bill_of_material_event` pattern.
+
+**Fields (both tables):**
+- `event_id` (string(36), PK)
+- `work_order_id` (FK → `work_order.work_order_id`, ON DELETE RESTRICT) on `work_order_event`, or `run_id` (FK → `production_run.run_id`, ON DELETE RESTRICT) on `production_run_event`
+- `event_type` (string)
+- `from_status` (nullable), `to_status` – the work-order or run status enum
+- `organization_id`, `actor_subject`, `actor_issuer` (string)
+- `command_id` (FK → `manufacturing_command_ledger.command_id`, ON DELETE RESTRICT, nullable)
+- `cancellation_reason` (string, nullable)
+- `created_at`
+
+#### ManufacturingCommandLedger
+The same migration adds a nullable `issuer` column to `manufacturing_command_ledger` and replaces the unique key with an issuer-inclusive one (`organization_id`, `issuer`, `actor_subject`, `operation_id`, `target_id`, `idempotency_key`; `NULLS NOT DISTINCT`, so existing NULL-issuer rows still deduplicate).
 
 ---
 

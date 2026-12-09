@@ -1,0 +1,21 @@
+meta {
+  name: ProductionRun-Get
+  type: http
+  seq: 65
+}
+
+get {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders/{{workOrderId}}/runs/{{runId}}
+  auth: inherit
+}
+
+docs {
+  operationId: getProductionRun
+  request: GET /api/v1/manufacturing/work-orders/{workOrderId}/runs/{runId}
+  status: Implemented read (Task 05.5 Chunk 3). Returns 200 with the scoped run after authentication, capability, and location-grant checks. A missing run or a mismatched workOrderId and runId pair returns 404. Read only; no persistence.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}

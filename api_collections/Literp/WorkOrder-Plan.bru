@@ -1,0 +1,37 @@
+meta {
+  name: WorkOrder-Plan
+  type: http
+  seq: 59
+}
+
+post {
+  url: http://{{host}}:{{port}}/api/v1/manufacturing/work-orders
+  body: json
+  auth: inherit
+}
+
+headers {
+  Idempotency-Key: work-order-plan-sample-0001
+}
+
+body:json {
+  {
+    "bomId": "{{bomId}}",
+    "locationId": "{{locationId}}",
+    "plannedQuantity": "10.000",
+    "plannedStart": "2027-01-15T08:00:00Z",
+    "plannedEnd": "2027-01-16T08:00:00Z",
+    "notes": "Sample planning note"
+  }
+}
+
+docs {
+  operationId: planWorkOrder
+  request: POST /api/v1/manufacturing/work-orders
+  status: Implemented command (Task 05.5 Chunk 4). Returns 201 with the planned work order after authentication, capability, authorized-location, and Idempotency-Key checks. Requires Idempotency-Key; the same key with the same payload replays the saved 201 body, and the same key with a different payload returns 409. Returns 400 for invalid input, 403 outside the location grant, 404 for a missing bill of material, finished product, or location, and 409 for an ineligible reference or a key conflict. Writes one PLANNED work order, one event, and one command-ledger row; no stock, reservation, or payment row is written.
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}
